@@ -1,0 +1,113 @@
+import { SEARCH_PERF_FIELDS, searchPerfDiff } from '../domain/search-perf';
+import type { ThemeId, WindowState } from './state';
+import { attr, escapeHtml } from './html';
+import { icon } from './icons';
+
+export function tmdbSettingsPanel(state: WindowState): string {
+  const status = state.tmdbKey
+    ? `<span class="tmdb-on">${icon('check')}已开启</span>`
+    : '<span class="muted">未配置</span>';
+  const omdbStatus = state.omdbKey
+    ? `<span class="tmdb-on">${icon('check')}已开启</span>`
+    : '<span class="muted">未配置（用内置共享 Key）</span>';
+  return `<div class="subpanel api-settings">
+    <section class="api-setting-card">
+      <p class="setting-note">TMDB 用于海报和中文信息；留空会关闭自动匹配。</p>
+      <div class="tmdb-config">
+        ${icon('film')}${status}
+        <label class="filter grow"><input type="password" autocomplete="off" data-tmdb-key data-focus-key="tmdb-key" placeholder="TMDB API Key (v3)" value="${attr(state.tmdbKey)}" aria-label="TMDB API Key"></label>
+        <button type="button" class="ghost" data-action="tmdb-key-save">保存</button>
+      </div>
+    </section>
+    <section class="api-setting-card">
+      <p class="setting-note">OMDb 用于补充 IMDb 评分和票数；留空使用共享 Key。</p>
+      <div class="tmdb-config">
+        ${icon('star')}${omdbStatus}
+        <label class="filter grow"><input type="password" autocomplete="off" data-omdb-key data-focus-key="omdb-key" placeholder="OMDb API Key（可选）" value="${attr(state.omdbKey)}" aria-label="OMDb API Key"></label>
+        <button type="button" class="ghost" data-action="omdb-key-save">保存</button>
+      </div>
+    </section>
+  </div>`;
+}
+
+/** 外观设置：主题与玻璃质感偏好。 */
+export function appearancePanel(state: WindowState): string {
+  const option = (id: ThemeId, label: string, glyph: string): string => {
+    const on = state.theme === id;
+    return `<button type="button" class="theme-option${on ? ' on' : ''}" data-action="set-theme" data-theme="${id}" aria-pressed="${on}">
+      ${icon(glyph)}<span>${label}</span>
+    </button>`;
+  };
+  return `<div class="subpanel">
+    <section class="appearance-card">
+      <div class="appearance-heading"><strong>外观模式</strong><span>跟随系统时，会随 macOS 外观自动切换</span></div>
+      <div class="theme-switch" role="group" aria-label="外观模式">
+      ${option('system', '跟随系统', 'monitor')}
+      ${option('light', '浅色', 'sun')}
+      ${option('dark', '深色', 'moon')}
+      </div>
+    </section>
+    <section class="appearance-card glass-preference">
+      <div class="appearance-heading"><strong>玻璃特效</strong><span>为面板和卡片增加半透明与背景模糊</span></div>
+      <button type="button" class="glass-toggle${state.glassEnabled ? ' on' : ''}" data-action="set-glass" role="switch" aria-checked="${state.glassEnabled}" aria-label="玻璃特效">
+        <span class="glass-toggle-track"><i></i></span><span>${state.glassEnabled ? '已开启' : '已关闭'}</span>
+      </button>
+    </section>
+  </div>`;
+}
+
+/** Native messaging 自检：验证 Safari 下能否借 appex 绕开扩展页 fetch 的 Cookie / CORS 限制 */
+export function nativePanel(state: WindowState): string {
+  const test = state.nativeTest;
+  const row = (label: string, value: string, ok: boolean | null): string => `<div class="native-row">
+    <span class="native-label">${label}</span>
+    <span class="native-value${ok === null ? '' : ok ? ' ok' : ' fail'}">${value}</span>
+  </div>`;
+  const detail = test
+    ? `<div class="native-result">
+        ${row('nativeMessaging 支持', test.supported ? '是' : '否', test.supported)}
+        ${row('IPC 回显', test.echoOk ? `连通 · ${test.echoMs ?? '-'} ms` : '失败', test.echoOk)}
+        ${row('appex 代发请求', test.fetchOk ? `HTTP ${test.fetchStatus ?? '-'} · ${test.fetchMs ?? '-'} ms` : '失败', test.fetchOk)}
+        ${row('返回字节', test.fetchBytes == null ? '-' : `${test.fetchBytes.toLocaleString()} 字节`, null)}
+        ${test.error ? `<p class="native-error">${attr(test.error)}</p>` : ''}
+      </div>`
+    : `<p class="empty-hint">尚未自检。填一个探测地址后点「开始自检」——先测 IPC 是否打通，再测 appex 能否出网。</p>`;
+  return `<div class="subpanel">
+    <div class="notice">${icon('plug')}<div><strong>Native Messaging 自检</strong><p>Safari 扩展页的 fetch 既不携带浏览器 Cookie，手动设置的 <code>Cookie</code> 头也会被当 forbidden header 剥掉。这里改由宿主 app 的 appex 代发请求（原生 URLSession 不受这两层限制）。</p></div></div>
+    <label class="field wide"><span>探测地址</span><input type="text" data-native-url spellcheck="false" placeholder="https://pt.example.com/" value="${attr(state.nativeProbeUrl)}"></label>
+    <label class="field wide"><span>Cookie（可选，原样带入请求头）</span><textarea data-native-cookie rows="2" spellcheck="false" placeholder="c_secure_uid=1; c_secure_pass=...">${attr(state.nativeProbeCookie)}</textarea></label>
+    <div class="native-actions">
+      <button type="button" class="primary" data-action="native-test" ${state.nativeTestBusy ? 'disabled' : ''}>${state.nativeTestBusy ? '自检中…' : '开始自检'}</button>
+      ${test?.fetchOk ? '<span class="native-pass">appex 出网正常</span>' : ''}
+    </div>
+    ${detail}
+  </div>`;
+}
+
+/**
+ * 搜索性能设置：站点请求超时 / 搜索并发 / 详情页请求间隔 / 影片信息并发 / 单批水合数量。
+ * 这些参数是「多站同时搜索」与「不打挂站点」之间的权衡，默认值偏保守（参考 PTD 的
+ * 限流思路），用户可按自己的站点数量与网络情况调节；每个输入框下方给出可调范围。
+ */
+export function searchPerfPanel(state: WindowState): string {
+  const changed = searchPerfDiff(state.searchPerf);
+  const rows = SEARCH_PERF_FIELDS.map((field) => {
+    const value = state.searchPerf[field.key];
+    return `<div class="perf-row">
+      <label class="perf-field">
+        <span class="perf-label">${escapeHtml(field.label)}<em>${escapeHtml(field.unit)}</em></span>
+        <input type="number" data-search-perf="${field.key}" data-focus-key="search-perf-${field.key}"
+          min="${field.min}" max="${field.max}" step="${field.step}" value="${value}"
+          aria-label="${attr(`${field.label}（${field.min}～${field.max}${field.unit}）`)}">
+      </label>
+      <p class="perf-hint"><span class="perf-range">可调 ${field.min}～${field.max}</span>${escapeHtml(field.hint)}</p>
+    </div>`;
+  }).join('');
+  return `<div class="subpanel">
+    <div class="perf-list">${rows}</div>
+    <div class="perf-actions">
+      <button type="button" class="primary" data-action="search-perf-save">保存设置</button>
+      <button type="button" class="ghost" data-action="search-perf-reset" ${changed.length === 0 ? 'disabled' : ''}>恢复默认</button>
+    </div>
+  </div>`;
+}

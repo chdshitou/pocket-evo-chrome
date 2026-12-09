@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.DS_Store
+
+dist-chrome/
+dist-safari/
+artifacts/
+*.zip
+.env
+.env.*
+pocket-evo-backup-*.json
+
+node_modules
