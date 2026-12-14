@@ -1,5 +1,6 @@
 import type { AggregatedStats } from '../domain/site-store';
 import { tidyStatValue } from '../domain/size';
+import { brandLogo } from '../window/icons';
 
 export type PopupState =
   | { kind: 'loading' }
@@ -46,7 +47,7 @@ function header(): string {
   const version = globalThis.chrome?.runtime?.getManifest?.().version;
   const subtitle = version ? `PT 站点管理 · v${escapeHtml(version)}` : 'PT 站点管理';
   return `<header class="dash-header">
-    <div class="dash-brand"><span class="dash-mark" aria-hidden="true"><svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.296 3.464 3.02 3.956M20.2 6 3 11l-.9-2.4c-.3-1.1.3-2.2 1.3-2.5l13.5-4c1.1-.3 2.2.3 2.5 1.3zM3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zm3.18-5.724 3.1 3.899"/></svg></span><div><strong>Pocket Evo</strong><span>${subtitle}</span></div></div>
+    <div class="dash-brand"><span class="dash-mark" aria-hidden="true">${brandLogo()}</span><div><strong>Pocket Evo</strong><span>${subtitle}</span></div></div>
     <button type="button" class="header-action" data-action="refresh" aria-label="刷新统计">${icon('refresh')}</button>
   </header>`;
 }

@@ -126,26 +126,31 @@ function bodyToString(body: BodyInit | null | undefined): string | undefined {
 }
 
 /**
- * 站点域专用的 HttpExecutor：借 appex 代发请求，从而带上 Cookie 头、绕过扩展页 fetch 限制。
+ * 站点域专用的 HttpExecutor 工厂：借 appex 代发请求，从而带上 Cookie 头、绕过扩展页 fetch 限制。
+ * 支持传入超时毫秒数，直接下发给原生 URLRequest.timeoutInterval，避免前后端超时不一致。
  * 传输层失败（连不上/超时）与 window fetch 一致地 throw；HTTP 错误码则作为已解析响应返回。
  * 站点解析不依赖响应头，故 getHeader 恒为 null。
  */
-export const nativeHttpExecutor: HttpExecutor = async (url, init) => {
-  const result = await nativeFetch(
-    url,
-    normalizeHeaders(init?.headers),
-    20000,
-    { method: init?.method, body: bodyToString(init?.body) },
-  );
-  if (result.error && !result.ok) throw new Error(result.error);
-  const response: HttpResponse = {
-    status: result.status,
-    ok: result.ok,
-    text: result.text,
-    getHeader: () => null,
+export function createNativeHttpExecutor(timeoutMs = 20000): HttpExecutor {
+  return async (url, init) => {
+    const result = await nativeFetch(
+      url,
+      normalizeHeaders(init?.headers),
+      timeoutMs,
+      { method: init?.method, body: bodyToString(init?.body) },
+    );
+    if (result.error && !result.ok) throw new Error(result.error);
+    const response: HttpResponse = {
+      status: result.status,
+      ok: result.ok,
+      text: result.text,
+      getHeader: () => null,
+    };
+    return response;
   };
-  return response;
-};
+}
+
+export const nativeHttpExecutor: HttpExecutor = createNativeHttpExecutor(20000);
 
 export interface NativeSelfTest {
   supported: boolean;

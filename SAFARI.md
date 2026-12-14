@@ -75,7 +75,7 @@ Xcode 工程默认**不带 `DEVELOPMENT_TEAM`**，这样编出来的 App 是 ad-
 `DEVELOPMENT_TEAM`（自动签名），编出来就是受信任的 `Apple Development` 签名，Safari 会记住它，
 重启 Safari、重启 Mac 都不丢，无需再开"允许未签名扩展"。
 
-- 发布源码不预置个人团队 ID；请通过 `POCKET_EVO_TEAM_ID` 或 Xcode 配置自己的团队。
+- 默认团队 ID：`KX22989WGS`（与本机 CookieCloud 的 Safari 扩展一致，即你的个人团队）。
 - 换团队/换 Apple ID：`POCKET_EVO_TEAM_ID=<你的TeamID> npm run build:safari:app`。
 - Xcode 里手动改也可以：两个 target 的 **Signing & Capabilities → Team** 选你的账号（自动签名）。
 - 个人团队的开发证书过期后（Xcode 会提示），在 Xcode 里重新登录/更新证书再构建一次即可，扩展不用重装。

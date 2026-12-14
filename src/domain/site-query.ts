@@ -378,8 +378,30 @@ const SIZE_RE = /[\d.]+\s*[KMGT]?i?B/i;
 /** 兜底用的严格体积样式：必须带 K/M/G/T 单位，避免把标题里的 "2026 B" 当体积 */
 const STRICT_SIZE_RE = /[\d.,]+\s*[KMGT]i?B(?![A-Za-z])/i;
 
-const RESOLUTION_RE = /(2160p|1080p|1080i|720p|480p|576p|4K|8K|UHD|HDR10\+?|DoVi|DV(?!D))/i;
-const SOURCE_RE = /(DVD(?:-?R(?:ip)?|-?Scr)?|WEB-DL|WEBDL|WEBRip|WEB-Rip|Blu-?Ray|BDRip|BRRip|HDTV|REMUX|HDRip|WEB)/i;
+/** 仅匹配真正的视频分辨率（不含 DV / DoVi / HDR 等动态范围标识，避免被误归类为独立分辨率筛选） */
+const RESOLUTION_RE = /(?<![A-Za-z0-9])(4320p|2160p|1080p|1080i|720p|576p|480p|8K|4K|UHD)(?![A-Za-z0-9])/i;
+const SOURCE_RE = /\b(DVD(?:-?R(?:ip)?|-?Scr)?|WEB[.-]?DL|WEB[.-]?Rip|Blu-?Ray|BDRip|BRRip|HDTV|REMUX|HDRip|WEB(?=[.\s/_-]|$))/i;
+
+/** 归一化分辨率：过滤 DV / DoVi / HDR / Other 等非分辨率标记，将 4K / UHD 统一并入 2160P */
+export function normalizeResolution(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const match = raw.trim().match(RESOLUTION_RE);
+  if (!match) return undefined;
+  const value = match[1]!.toUpperCase();
+  if (value === 'UHD' || value === '4K') return '2160P';
+  if (value === '1080I') return '1080i';
+  return value;
+}
+
+/** 归一化资源来源：WEB / WEBDL → WEB-DL；WEBRIP / WEB-RIP → WEB-RIP；Blu-Ray → BLURAY；DVD* → DVD */
+export function normalizeSource(raw: string): string {
+  const value = raw.trim().toUpperCase();
+  if (value.startsWith('DVD')) return 'DVD';
+  if (/^BLU-?RAY$/.test(value)) return 'BLURAY';
+  if (/^WEB[.-]?RIP$/.test(value)) return 'WEB-RIP';
+  if (/^(?:WEB|WEB[.-]?DL)$/.test(value)) return 'WEB-DL';
+  return value;
+}
 /** 具体字幕类别识别（字幕筛选用） */
 export function detectSubtitle(text: string): string | undefined {
   if (!text) return undefined;
@@ -446,15 +468,13 @@ export function cleanSubtitle(text: string): string {
 /** 从种子标题提取筛选维度 */
 export function extractFacets(title: string): Facets {
   const facets: Facets = {};
-  const resolution = title.match(RESOLUTION_RE);
+  const resolution = normalizeResolution(title);
   if (resolution) {
-    const value = resolution[1]!.toUpperCase();
-    facets.resolution = value === 'UHD' || value === '4K' ? '2160P' : value.replace('I', 'i');
+    facets.resolution = resolution;
   }
   const source = title.match(SOURCE_RE);
   if (source) {
-    const value = source[1]!.toUpperCase();
-    facets.source = value.startsWith('DVD') ? 'DVD' : /^BLU-?RAY$/i.test(source[1]!) ? 'BLURAY' : value;
+    facets.source = normalizeSource(source[1]!);
   }
   const subtitle = detectSubtitle(title);
   if (subtitle) facets.subtitle = subtitle;
@@ -516,7 +536,8 @@ function hasWordChar(text: string): boolean {
  *  按「view ... torrent」形态一律判为操作提示，标题回落到链接文本——AlphaRatio 的链接文本
  *  就是完整发布名，不拦会让整页结果标题都变成「View Auto Torrent」。 */
 function usableAttrTitle(anchor: Element): string {
-  const attrTitle = (anchor.getAttribute('title') ?? '').trim();
+  // GPW 新版把完整发布文件名放在 data-tooltip（title 属性为空），兼容读取
+  const attrTitle = (anchor.getAttribute('title') || anchor.getAttribute('data-tooltip') || '').trim();
   if (!attrTitle) return '';
   const lower = attrTitle.toLowerCase();
   if (GENERIC_LINK_TITLES.has(lower)) return '';
@@ -536,10 +557,15 @@ function extractRowSubtitle(anchor: Element, title: string, preferAnchorText: bo
   let text = '';
   if (cell) {
     const clone = cell.cloneNode(true) as HTMLElement;
-    clone.querySelectorAll('a, img, input, button, select').forEach((node) => node.remove());
+    clone.querySelectorAll(
+      'a, img, input, button, select, .vote_controls, .stats-content, .add_bookmark, .tags, .team_name, .TableTorrent-titleActions, .TableTorrent-titleCheck',
+    ).forEach((node) => node.remove());
     text = (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
   }
-  const anchorText = (anchor.textContent ?? '').replace(/\s+/g, ' ').trim();
+  const anchorText = (anchor.textContent ?? '')
+    .replace(/\s*\(Outline\)/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!hasWordChar(text) && preferAnchorText && hasWordChar(anchorText) && anchorText !== title) {
     text = anchorText;
   }
@@ -594,7 +620,7 @@ function columnRoleOf(head: Element): RowColumnRole {
     const text = label.trim();
     if (!text) continue;
     if (/完成|完成人|snatch|completed|downloads completed|^(?:c|got)$/i.test(text)) return 'completed';
-    if (/大小|体积|size/i.test(text)) return 'size';
+    if (/大小|体积|size|taille/i.test(text)) return 'size';
     if (/种子|做种|seeder|seed/i.test(text)) return 'seeders';
     if (/下载|吸血|leecher|leech/i.test(text)) return 'leechers';
     // 缩写列名：XBTIT 的 S/L/C、KaraGarga 的 Sd/Lch、ExoticaZ 的 S/L。
@@ -734,14 +760,24 @@ function siblingHeaderRoles(row: Element): Map<number, RowColumnRole> | null {
 /** 完成数必须来自明确的列语义，不能用末列数字或“已下载”布尔状态代替。 */
 function rowCompleted(row: Element | null): string | undefined {
   if (!row) return undefined;
-  const explicit = row.querySelector('a[href*="viewsnatches"], a[href*="snatches"], .t_completed, td.completed, [data-completed]');
+  const explicit = row.querySelector('a[href*="viewsnatches"], a[href*="snatches"], .t_completed, td.completed, .TableTorrent-cellStatSnatches, [data-completed]');
   const direct = torrentCompleted(explicit?.getAttribute('data-completed')) ?? torrentCompleted(explicit?.textContent);
   if (direct !== undefined) return direct;
   const roles = headerColumnRoles(row);
   const starts = cellStartColumns(row);
-  for (const [index, cell] of rowCells(row).entries()) {
+  const cells = rowCells(row);
+  for (const [index, cell] of cells.entries()) {
     if (classRoleOf(cell) === 'completed' || (roles && rowColumnExtent(row) === roles.size && roles.get(starts[index] ?? index) === 'completed')) {
       const count = torrentCompleted(cell.textContent);
+      if (count !== undefined) return count;
+    }
+  }
+  // 经典 Gazelle（如 HD-F）的种子行固定列序为 [体积, 完成(Snatches), 做种, 下载]，
+  // 表头有时无文本或 colspan 不对齐时，取体积列后的第一个纯数字列
+  if (row.matches('.group_torrent, .TableTorrent-rowTitle')) {
+    const sizeIdx = cells.findIndex((cell) => !!sizeIn((cell.textContent ?? '').trim()));
+    if (sizeIdx >= 0 && sizeIdx + 3 < cells.length) {
+      const count = torrentCompleted(cells[sizeIdx + 1]!.textContent);
       if (count !== undefined) return count;
     }
   }
@@ -996,14 +1032,131 @@ function harvestGroupTitles(doc: Document): Map<string, string> {
     if (candidate.length < 2 || candidate.length > 120) continue;
     // 组标题容器（组行 / 影片信息块）里的年份与原片名：同容器查找，跨不到别的组
     const container = anchor.closest('tr') ?? anchor.parentElement ?? anchor;
-    const year = (container.querySelector('.MovieInfo-year, .TableTorrent-movieInfoYear')?.textContent ?? '')
+    let year = (container.querySelector('.MovieInfo-year, .TableTorrent-movieInfoYear')?.textContent ?? '')
       .replace(/[()\s]/g, '').trim();
+    if (!year) {
+      // HD-F 等经典 Gazelle 把年份直接写在组标题链接后面："Clayface [2026]"
+      const siblingText = (anchor.nextSibling?.textContent ?? '').trim();
+      year = siblingText.match(/^[\[（(]\s*((?:19|20)\d{2})\s*[\]）)]/)?.[1] ?? '';
+    }
     const original = (container.querySelector('.MovieInfo-subTitle, .TableTorrent-movieInfoSubtitle')?.textContent ?? '')
       .replace(/\s+/g, ' ').trim();
     const parts = [candidate, year ? `(${year})` : '', original].filter(Boolean);
     titles.set(id, parts.join(' '));
   }
   return titles;
+}
+
+interface GazelleGroupMeta {
+  imdbId?: string;
+  imdbRating?: string;
+  doubanId?: string;
+  doubanRating?: string;
+  posterUrl?: string;
+  year?: string;
+  categoryTag?: string;
+}
+
+/** 提取 Gazelle / GPW 组行上的影片元数据（IMDb / 豆瓣 / 海报 / 年份 / 分类），供同组种子行继承。 */
+function harvestGroupMeta(doc: Document, origin: string): Map<string, GazelleGroupMeta> {
+  const map = new Map<string, GazelleGroupMeta>();
+  const rows = Array.from(doc.querySelectorAll('tr.TableTorrent-rowMovieInfo[group-id], tr.group'));
+  for (const row of rows) {
+    let groupId = row.getAttribute('group-id') ?? '';
+    const groupLink = row.querySelector('a[href*="torrents.php?id="]');
+    if (!groupId) {
+      groupId = (groupLink?.getAttribute('href') ?? '').match(/[?&]id=(\d+)/i)?.[1] ?? '';
+    }
+    if (!groupId || map.has(groupId)) continue;
+    const meta: GazelleGroupMeta = {};
+    const yearNode = row.querySelector('.MovieInfo-year, .TableTorrent-movieInfoYear');
+    const yearFromNode = (yearNode?.textContent ?? '').match(/(19|20)\d{2}/)?.[0];
+    const yearFromSibling = (groupLink?.nextSibling?.textContent ?? '').match(/[\[（(]\s*((?:19|20)\d{2})\s*[\]）)]/)?.[1];
+    if (yearFromNode || yearFromSibling) meta.year = yearFromNode ?? yearFromSibling;
+    const catMatch = (row.querySelector('.group_info')?.textContent ?? '').match(/\[(Film(?:\s+d'animation)?|Série(?:\s+d'animation)?|Documentaire|Spectacle|Concert)\]/i);
+    if (catMatch) meta.categoryTag = catMatch[1]!.trim();
+    const imdbLink = row.querySelector('a[href*="imdb.com/title/tt"], [data-imdb-id]');
+    const imdbRaw = imdbLink?.getAttribute('data-imdb-id') ?? imdbLink?.getAttribute('href') ?? '';
+    const imdbMatch = imdbRaw.match(/\b(tt\d{6,9})\b/i);
+    if (imdbMatch) {
+      meta.imdbId = imdbMatch[1]!.toLowerCase();
+      const rating = (imdbLink?.textContent ?? '').match(/\b(\d\.\d)\b/)?.[1];
+      if (rating) meta.imdbRating = rating;
+    }
+    const doubanLink = row.querySelector('a[href*="movie.douban.com/subject/"]');
+    const doubanMatch = (doubanLink?.getAttribute('href') ?? '').match(/subject\/(\d+)/);
+    if (doubanMatch) {
+      meta.doubanId = doubanMatch[1];
+      const rating = (doubanLink?.textContent ?? '').match(/\b(\d\.\d)\b/)?.[1];
+      if (rating) meta.doubanRating = rating;
+    }
+    const img = row.querySelector<HTMLImageElement>('.TableTorrent-cellMovieInfoPoster img[src], .group_image img[src]');
+    const src = img?.getAttribute('src')?.trim();
+    if (src && !/no-?image|placeholder/i.test(src)) {
+      meta.posterUrl = absolute(src, origin);
+    }
+    if (meta.imdbId || meta.doubanId || meta.posterUrl || meta.year || meta.categoryTag) map.set(groupId, meta);
+  }
+  return map;
+}
+
+const HDF_LANG_TOKEN_RE = /^(?:VFF|VFQ|VFI|VOF|VOQ|VF2|VO|MULTI|TRUEFRENCH|FRENCH|StFR|VOSTFR|SUBFRENCH|Cust)$/i;
+const HDF_CODEC_RE = /^(?:H\.?26[45]|x26[45]|AVC|HEVC|AV1|VP9|MPEG-?2|VC-?1)$/i;
+const HDF_RES_RE = /^(?:2160p|1080p|1080i|720p|576p|480p|4K|UHD)$/i;
+
+const HDF_HOST_RE = /(?:^|\.)hdf\.world$/i;
+
+/** 清理 HD-F 未分组行（或带杂项的副标题）：剔除投票统计、标签逗号与纯法语音轨块，保留 [年份] [分类] [来源/编码/分辨率] 与流媒体/HDR/DV 规格 */
+function cleanHdfFlatSubtitle(raw: string): string {
+  return raw
+    .replace(/\b\d+\s*👍[\s\S]*?(?:Positif|Négatif)\b/gi, ' ')
+    .replace(/\[(?:VFF|VFQ|VFI|VOF|VOQ|VF2|VO|MULTI|TRUEFRENCH|FRENCH|StFR|VOSTFR|SUBFRENCH)(?:\s*\/\s*(?:VFF|VFQ|VFI|VOF|VOQ|VF2|VO|MULTI|TRUEFRENCH|FRENCH|StFR|VOSTFR|SUBFRENCH))*\]/gi, ' ')
+    .replace(/(?:^|\s),\s*,+/g, ' ')
+    .replace(/\]\s*(?=[A-Z0-9])/g, '] ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * 参考 PTP 格式整理 HD-F 种子行：
+ * - title 拼成标准点分发布名（如 Clayface.2026.2160p.ATVP.WEB-DL.HDR10+.DV.H265-HAROLD）
+ * - subtitleText 仅保留干净的规格摘要（如 [2026] [Film] [WEB-DL / H265 / 2160p] ATVP / HDR10+ / DV）
+ */
+function formatHdfTorrent(
+  groupTitle: string | undefined,
+  meta: GazelleGroupMeta | undefined,
+  mediaTag: string | undefined,
+  rawSpec: string,
+  teamName: string | undefined,
+): { title: string; subtitleText: string } {
+  const tokens = rawSpec.split(/\s*\/\s*/).map((item) => item.trim()).filter(Boolean);
+  const codec = tokens.find((t) => HDF_CODEC_RE.test(t));
+  const resolution = tokens.find((t) => HDF_RES_RE.test(t));
+  const extras = tokens.filter((t) => t !== codec && t !== resolution && !HDF_LANG_TOKEN_RE.test(t));
+  const cleanName = (groupTitle ?? '')
+    .replace(/\s*\((?:19|20)\d{2}\)\s*$/, '')
+    .replace(/\s+/g, '.')
+    .trim();
+  const releaseParts = [
+    cleanName,
+    meta?.year,
+    resolution,
+    ...extras.filter((t) => /^(?:ATVP|AMZN|NF|DSNP|HMAX|MAX|iT|MA|PMTP|PCOK|HULU|CR)$/i.test(t)),
+    mediaTag,
+    ...extras.filter((t) => !/^(?:ATVP|AMZN|NF|DSNP|HMAX|MAX|iT|MA|PMTP|PCOK|HULU|CR)$/i.test(t)),
+    codec,
+  ].filter(Boolean);
+  const baseTitle = releaseParts.join('.') || rawSpec;
+  const title = teamName ? `${baseTitle}-${teamName}` : baseTitle;
+
+  const bracketSpec = [mediaTag, codec, resolution].filter(Boolean).join(' / ');
+  const subtitleParts = [
+    meta?.year ? `[${meta.year}]` : '',
+    meta?.categoryTag ? `[${meta.categoryTag}]` : '',
+    bracketSpec ? `[${bracketSpec}]` : '',
+    extras.join(' / '),
+  ].filter(Boolean);
+  return { title, subtitleText: subtitleParts.join(' ') };
 }
 
 /** GPW 影片组标题：详情页是 .MovieInfo-title（+ .MovieInfo-year + .MovieInfo-subTitle 原片名），
@@ -1045,6 +1198,7 @@ export function parseSearchResults(site: StoredSite, html: string): SearchHit[] 
   // 组标题映射（Gazelle 组行 / GPW MovieInfo）：资源行标题只是发布名，
   // 组标题既是卡片主标题，也是关键字复核时对得上用户输入的那一半
   const groupTitles = harvestGroupTitles(doc);
+  const groupMeta = harvestGroupMeta(doc, origin);
   // 预扫描：同页哪些影片组带有种子行。折叠视图（GPW / PTP）里组行只是标题行，
   // 体积/做种全在种子行上，组行本身没有任何统计
   const groupsWithTorrentRows = new Set<string>();
@@ -1110,19 +1264,90 @@ export function parseSearchResults(site: StoredSite, html: string): SearchHit[] 
     // 完整名候选：title 属性（NexusPHP）与 output 属性（inTheShadow 变体），取更长的那个，
     // 都比可见文本长时才用它，避免拿截断文本当标题
     const attrFull = outputTitle.length > usableAttr.length ? outputTitle : usableAttr;
-    const title = names.title
+    let title = names.title
       ?? (isGazelleTorrent && usableAttr ? usableAttr
         : (attrFull.length >= textTitle.length ? attrFull : textTitle))
       ?? attrTitle;
     if (!title || title.length < 2) continue;
     seen.add(id);
+    // 组标题与组元数据（GPW / HD-F 等 Gazelle 家族）
+    const rowGroupId = row?.getAttribute('group-id')
+      ?? href.match(/torrents\.php\?[^#]*?(?:[?&]|\b)id=(\d+)/i)?.[1];
+    const groupTitle = (rowGroupId ? groupTitles.get(rowGroupId) : undefined)
+      ?? movieInfoGroupTitle(row ?? anchor);
+    // HD-F 等 Gazelle 站点：种子行链接文本只有 "H264 / 1080p / VFF / VO / StFR / ATVP"，
+    // 片源在同单元格的 a[href*="media="]（如 WEB-DL），制作组在 .team_name（如 HAROLD），
+    // 没有完整发布名属性时一并拼出完整标题，确保分辨率/来源/制作组与片名完整解析
+    const rowTeamName = isGazelleTorrent || HDF_HOST_RE.test(new URL(origin).hostname)
+      ? (row?.querySelector('.team_name')?.textContent ?? '').replace(/\s+/g, ' ').trim() || undefined
+      : undefined;
+    const rowMediaTag = isGazelleTorrent || HDF_HOST_RE.test(new URL(origin).hostname)
+      ? (row?.querySelector('.torrent_info a[href*="media="], a[href*="media="]')?.textContent ?? '').replace(/\s+/g, ' ').trim() || undefined
+      : undefined;
+    const gMeta = rowGroupId ? groupMeta.get(rowGroupId) : undefined;
+    const isHdfSite = HDF_HOST_RE.test(new URL(origin).hostname);
+    let hdfSubtitle: string | undefined;
+    const isHdfGroupedSpec = isGazelleTorrent && !usableAttr && (rowTeamName || rowMediaTag)
+      && (row?.classList.contains('group_torrent') || title.includes('/'));
+    if (isHdfGroupedSpec) {
+      const formatted = formatHdfTorrent(groupTitle, gMeta, rowMediaTag, title, rowTeamName);
+      title = formatted.title;
+      hdfSubtitle = formatted.subtitleText;
+    } else if (isHdfSite && row) {
+      // HD-F 未分组扁平行：链接文本是片名（如 Clayface），技术规格在同单元格其余文本里
+      const cell = anchor.closest('td');
+      if (cell) {
+        const clone = cell.cloneNode(true) as HTMLElement;
+        clone.querySelectorAll('.vote_controls, .stats-content, .add_bookmark, .tags, .team_name, .db-links-container, img, input, button, select').forEach((node) => node.remove());
+        // 只删掉标题链和 [T | FL | S | P] 操作链，保留规格文本
+        clone.querySelectorAll('a[href]').forEach((a) => {
+          const h = a.getAttribute('href') ?? '';
+          const txt = (a.textContent ?? '').trim();
+          if (/action=download|reportsv2|torrentid=\d+$/.test(h) || txt === title || /^[TFSP]$|^(?:DL|FL)$/i.test(txt)) {
+            a.remove();
+          }
+        });
+        const cleaned = cleanHdfFlatSubtitle((clone.textContent ?? '').replace(/\[\s*\|\s*(?:\|\s*)*\]/g, ' '));
+        if (cleaned) {
+          hdfSubtitle = cleaned;
+          const subFacets = extractFacets(cleaned);
+          const year = cleaned.match(/\[((?:19|20)\d{2})\]/)?.[1];
+          const codec = cleaned.match(/\b(H\.?26[45]|x26[45]|AVC|HEVC)\b/i)?.[1];
+          const extras = (cleaned.match(/(?:HDR10\+|\b(?:ATVP|AMZN|NF|DSNP|HMAX|HDR10|HDR|DV|DoVi|Atmos|TrueHD|IMAX)\b)/gi) ?? [])
+            .filter((v, i, arr) => arr.findIndex((x) => x.toLowerCase() === v.toLowerCase()) === i);
+          const releaseParts = [
+            title.replace(/\s+/g, '.'),
+            year,
+            subFacets.resolution?.toLowerCase(),
+            ...extras.filter((t) => /^(?:ATVP|AMZN|NF|DSNP|HMAX)$/i.test(t)),
+            subFacets.source,
+            ...extras.filter((t) => !/^(?:ATVP|AMZN|NF|DSNP|HMAX)$/i.test(t)),
+            codec,
+          ].filter(Boolean);
+          if (releaseParts.length > 1) {
+            title = rowTeamName ? `${releaseParts.join('.')}-${rowTeamName}` : releaseParts.join('.');
+          }
+        }
+      }
+    }
+    // GPW HTML 行内自带 .TorrentTitle 规格条（含 Dolby Atmos / Dolby Vision / HDR10+ / 中字）
+    const gpwSubtitle = row?.classList.contains('TableTorrent-rowTitle')
+      ? (anchor.querySelector('.TorrentTitle')?.textContent ?? '')
+          .replace(/\s*\(Outline\)/gi, '')
+          .replace(/\bWEB\b/g, 'WEB-DL')
+          .replace(/\s*\/\s*/g, ' / ')
+          .replace(/\s+/g, ' ')
+          .trim() || undefined
+      : undefined;
     // 行内结构自带副标题时（TTG 的中文片名/类别 span），优先于从单元格残文里刮
-    const rowSubtitle = names.subtitle;
+    const rowSubtitle = hdfSubtitle ?? gpwSubtitle ?? names.subtitle;
     const stats = row ? rowStats(row) : null;
-    let imdbId = rowImdbId(row);
-    let posterUrl: string | undefined;
-    let imdbRating: string | undefined;
+    let imdbId = rowImdbId(row) ?? gMeta?.imdbId;
+    let posterUrl: string | undefined = gMeta?.posterUrl;
+    let imdbRating: string | undefined = gMeta?.imdbRating;
     let imdbVotes: string | undefined;
+    const doubanId = gMeta?.doubanId;
+    const doubanRating = gMeta?.doubanRating;
     let size = stats?.size;
     let seeders = stats?.seeders;
     let leechers = stats?.leechers;
@@ -1175,15 +1400,17 @@ export function parseSearchResults(site: StoredSite, html: string): SearchHit[] 
       imdbVotes = nameExtras.imdbVotes;
     }
     const facets = extractFacets(title);
-    // 字幕常写在小字体副标题而非主标题，主标题没识别到时回退到副标题
-    if (!facets.subtitle && subtitleText) facets.subtitle = detectSubtitle(subtitleText);
+    // 字幕/分辨率/来源常写在副标题而非主标题，主标题没识别到时回退到副标题
+    if (subtitleText) {
+      if (!facets.resolution || !facets.source) {
+        const subFacets = extractFacets(subtitleText);
+        if (!facets.resolution && subFacets.resolution) facets.resolution = subFacets.resolution;
+        if (!facets.source && subFacets.source) facets.source = subFacets.source;
+      }
+      if (!facets.subtitle) facets.subtitle = detectSubtitle(subtitleText);
+    }
+    if (!facets.group && rowTeamName) facets.group = rowTeamName;
     if (!facets.group && subtitleText) facets.group = extractGroup(subtitleText);
-    // 组标题：GPW 行上直接带 group-id 属性（最可靠），其次从链接里解组 id 查组行映射，
-    // 最后向上找最近的影片信息块（GPW 详情态 / 组行不是链接的变体）
-    const rowGroupId = row?.getAttribute('group-id')
-      ?? href.match(/torrents\.php\?[^#]*?(?:[?&]|\b)id=(\d+)/i)?.[1];
-    const groupTitle = (rowGroupId ? groupTitles.get(rowGroupId) : undefined)
-      ?? movieInfoGroupTitle(row ?? anchor);
     hits.push({
       siteId: site.id,
       siteName: site.name,
@@ -1210,6 +1437,8 @@ export function parseSearchResults(site: StoredSite, html: string): SearchHit[] 
       imdbId,
       imdbRating,
       imdbVotes,
+      doubanId,
+      doubanRating,
     });
     if (hits.length >= 30) break;
   }
@@ -1842,24 +2071,31 @@ function gazelleHitToSearchHit(site: StoredSite, item: GazelleHit): SearchHit {
     ? cleanSubtitle(stripTitleFromSubtitle(item.subtitleText, item.title)).slice(0, 160) || undefined
     : undefined;
   const facets = extractFacets(item.title);
-  if (!facets.subtitle && subtitleText) facets.subtitle = detectSubtitle(subtitleText);
+  const subFacets = subtitleText ? extractFacets(subtitleText) : {};
+  const resolution = facets.resolution ?? subFacets.resolution ?? normalizeResolution(item.resolution);
+  const source = facets.source ?? subFacets.source ?? (item.source ? normalizeSource(item.source) : undefined);
+  const group = facets.group ?? item.group ?? subFacets.group;
+  const subtitle = facets.subtitle ?? (subtitleText ? detectSubtitle(subtitleText) : undefined);
   return {
     siteId: site.id,
     siteName: site.name,
     title: item.title,
+    groupTitle: item.groupTitle,
     link: item.link,
     size: item.size,
     seeders: item.seeders,
     leechers: item.leechers,
     completed: item.completed,
     publishedAt: item.publishedAt,
-    resolution: facets.resolution,
-    group: facets.group,
-    subtitle: facets.subtitle,
+    resolution,
+    group,
+    subtitle,
     subtitleText,
-    source: facets.source,
+    source,
     posterUrl: item.posterUrl,
     imdbId: item.imdbId,
+    doubanId: item.doubanId,
+    promotion: item.promotion,
   };
 }
 
@@ -2176,9 +2412,10 @@ export async function searchSites(
     // JSON 不通（旧版 Gazelle 未开 ajax、Cookie 失效等）时回退既有 HTML 抓取，保证不会比现状差。
     if (family === 'gazelle-json') {
       const json = await gazelleJsonSearch(site, keyword, limited);
-      // JSON 有结果、且真的与关键字相关时才认账；站点忽略 searchstr 返回全量列表时
-      // （一条都不命中）照样回退 HTML 表单检索，避免用户看到静默的「搜不到」
-      if (json.hits.length > 0 && jsonHitsOnTopic(json.hits, keyword)) {
+      // GPW 等电影型 Gazelle 站若 JSON 端点剥掉了全部画质/来源/规格信息，回退 HTML 表格获取完整发布名与中字/杜比徽章
+      const jsonHasUsefulSpecs = json.hits.some((hit) => !!(hit.resolution || hit.source || hit.subtitleText));
+      const preferHtmlOnEmptySpecs = /greatposterwall\.com$/i.test(new URL(siteOrigin(site)).hostname) && !jsonHasUsefulSpecs;
+      if (json.hits.length > 0 && jsonHitsOnTopic(json.hits, keyword) && !preferHtmlOnEmptySpecs) {
         return { site, hits: json.hits, error: null as string | null };
       }
       // JSON 零结果一律回退 HTML 浏览页：Gazelle 各分支的 ajax.php 行为并不统一
@@ -3339,9 +3576,22 @@ export async function fetchSiteStats(site: StoredSite, http: HttpExecutor): Prom
   // 首页只抓一次：Unit3D 顶栏统计条、扩展架构的自链接发现都要用它。
   // 这些站单页 400KB+，重复抓等于多等一轮请求 + 多解析一遍整页。
   // mTorrent / F3NIX 例外：用户统计的 uid 不进 URL（profile 端点就是「我的」），
-  // 首页对它们零信息量，抓回来只是一轮 SPA 空壳 + 一次整页解析
-  const home = family === 'mtorrent' || family === 'beyondhd'
-    ? { userId: null, seedingFromTopBar: null, infoBar: null }
+  // 首页对它们零信息量，抓回来只是一轮 SPA 空壳 + 一次整页解析。
+  // 通用 HTML 家族（NexusPHP / Gazelle / XBTIT 等）若已缓存上次读取到的 userId，
+  // 直接跳过首页抓用户资料页 + 并行拉做种统计；仅当用户资料页未拿到数据时再回退抓首页。
+  const knownUid = site.stats?.userId?.trim() || null;
+  const canSkipHomepageWithUid = Boolean(
+    knownUid && (
+      family === 'nexusphp'
+      || family === 'browsephp'
+      || family === 'tbsource'
+      || family === 'gazelle'
+      || family === 'xbtit'
+    ),
+  );
+  let skippedHomepage = canSkipHomepageWithUid;
+  let home: HomepageInfo = family === 'mtorrent' || family === 'beyondhd' || canSkipHomepageWithUid
+    ? { userId: knownUid, seedingFromTopBar: null, infoBar: null }
     : await fetchHomepage(site, http);
   // Unit3D 的顶栏统计条在站内任意页面都有，一次就给全上传/下载/分享率/魔力/做种数。
   // 拿到了就直接返回：再打用户页、JSON 接口、做种列表只是多几轮大页面解析
@@ -3382,8 +3632,10 @@ export async function fetchSiteStats(site: StoredSite, http: HttpExecutor): Prom
   const stats: SiteStats = { updatedAt: Date.now() };
   let failure = '未能解析用户信息或做种列表，需要补充该站的页面/API 适配';
   let hasUserInfo = false;
-  const infoUrl = userInfoUrl(site, home.userId);
-  if (infoUrl) {
+
+  const loadUserInfo = async (targetUid: string | null): Promise<void> => {
+    const infoUrl = userInfoUrl(site, targetUid);
+    if (!infoUrl) return;
     try {
       const response = await fetchWithCookie(site, infoUrl, http, profile.headers);
       const accessError = pageAccessError(response.text);
@@ -3399,7 +3651,7 @@ export async function fetchSiteStats(site: StoredSite, http: HttpExecutor): Prom
           stats.bonus = info.bonus;
           stats.level = info.level;
           stats.invites = info.invites;
-          stats.userId = info.userId ?? home.userId ?? null;
+          stats.userId = info.userId ?? targetUid ?? null;
           if (info.seedingSize && stats.seedingCount == null) stats.seedingVolume = info.seedingSize;
           if (info.seedingCount != null && stats.seedingCount == null) stats.seedingCount = info.seedingCount;
         }
@@ -3407,7 +3659,38 @@ export async function fetchSiteStats(site: StoredSite, http: HttpExecutor): Prom
     } catch (error) {
       failure = error instanceof Error ? error.message : '用户信息请求失败';
     }
+  };
+
+  // 已知 userId 且顶栏未直接提供做种数时，用户资料页与做种列表并发拉取，省去一轮串行等待
+  const initialUid = home.userId ?? null;
+  const needParallelSeeding = Boolean(
+    initialUid
+    && home.seedingFromTopBar == null
+    && home.infoBar?.seedingCount == null,
+  );
+  const parallelCommunityPromise = needParallelSeeding && family === 'gazelle'
+    ? fetchGazelleCommunitySeeding(site, http).catch(() => null)
+    : Promise.resolve(null);
+  const parallelSeedingPromise = needParallelSeeding
+    && (family === 'nexusphp' || family === 'browsephp' || family === 'tbsource' || family === 'xbtit')
+    ? fetchSeeding(site, initialUid!, http).catch(() => null)
+    : Promise.resolve(null);
+
+  const [, parallelCommunity, parallelSeeding] = await Promise.all([
+    loadUserInfo(initialUid),
+    parallelCommunityPromise,
+    parallelSeedingPromise,
+  ]);
+
+  // 跳过首页但缓存的 uid 失效或页面需顶栏兜底时，回退抓一次首页补齐
+  if (!hasUserInfo && skippedHomepage) {
+    skippedHomepage = false;
+    home = await fetchHomepage(site, http);
+    if (home.userId && home.userId !== initialUid) {
+      await loadUserInfo(home.userId);
+    }
   }
+
   const userId = stats.userId ?? home.userId ?? null;
   // userdetails 缺失/失败的字段用首页顶栏兜底（部分站 userdetails 结构特殊或被拦，顶栏仍有完整数据）
   const bar = home.infoBar;
@@ -3425,11 +3708,16 @@ export async function fetchSiteStats(site: StoredSite, http: HttpExecutor): Prom
   if (home.seedingFromTopBar != null) stats.seedingCount = home.seedingFromTopBar;
   // Unit3D 顶栏同时给了做种数，先于下面的做种列表请求
   if (stats.seedingCount == null && home.infoBar?.seedingCount != null) stats.seedingCount = home.infoBar.seedingCount;
-  if (stats.seedingCount == null && userId) {
+  if (stats.seedingCount == null && parallelCommunity != null) stats.seedingCount = parallelCommunity;
+  if (parallelSeeding) {
+    if (stats.seedingCount == null) stats.seedingCount = parallelSeeding.count;
+    if (!stats.seedingVolume && parallelSeeding.volume) stats.seedingVolume = parallelSeeding.volume;
+  }
+  if (stats.seedingCount == null && userId && !(needParallelSeeding && family === 'gazelle')) {
     const community = await fetchGazelleCommunitySeeding(site, http);
     if (community != null) stats.seedingCount = community;
   }
-  if (stats.seedingCount == null && userId) {
+  if (stats.seedingCount == null && userId && !(needParallelSeeding && userId === initialUid && (family === 'nexusphp' || family === 'browsephp' || family === 'tbsource' || family === 'xbtit'))) {
     const seeding = await fetchSeeding(site, userId, http);
     if (seeding) {
       stats.seedingCount = seeding.count;

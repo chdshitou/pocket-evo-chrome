@@ -76,6 +76,16 @@ export interface BackupData {
 
 export const SITE_STORAGE_KEY = 'pocketEvo.sites';
 
+/** 站点读取结果超过 12 小时视为过期，供「仅补读」筛选 */
+export const READ_STALE_MS = 12 * 60 * 60 * 1000;
+
+/** 判断启用站点是否需要补读：尚未成功读取过，或上次读取距今超过 12 小时 */
+export function isSiteStaleForRead(site: Pick<StoredSite, 'enabled' | 'lastRead'>, now = Date.now()): boolean {
+  if (!site.enabled) return false;
+  if (!site.lastRead?.ok) return true;
+  return now - site.lastRead.at > READ_STALE_MS;
+}
+
 /** 由弹窗生成的 SiteDraft 转成可持久化的站点 */
 export function siteFromDraft(draft: SiteDraft, now = Date.now()): StoredSite {
   return {

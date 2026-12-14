@@ -8,6 +8,7 @@ import { isPlaceholderTitle, hasChineseValue } from '../domain/media-title';
 import QRCode from 'qrcode';
 import {
   duplicateSite,
+  isSiteStaleForRead,
   mergeSitesById,
   parseStoredSites,
   parseBackup,
@@ -20,8 +21,20 @@ import {
   type SiteStats,
   type StoredSite,
 } from '../domain/site-store';
-import { fetchSiteStats, fetchWithCookie, searchSites, withRequestTimeout, type SearchHit } from '../domain/site-query';
+import { extractFacets, fetchSiteStats, fetchWithCookie, normalizeResolution, searchSites, withRequestTimeout, type SearchHit } from '../domain/site-query';
 import { DEFAULT_SEARCH_PERF, SEARCH_PERF_FIELDS, clampSearchPerfValue, normalizeSearchPerf, type SearchPerf } from '../domain/search-perf';
+import { DEFAULT_GLASS_CONFIG, GLASS_PRESETS, glassCssVars, normalizeGlassConfig, type GlassConfig } from '../domain/glass-config';
+import {
+  SEARCH_SITE_PRESETS_KEY,
+  createPresetId,
+  effectivePresetSiteIds,
+  generatePresetsFromTags,
+  mergeSearchPresets,
+  normalizeSearchPresets,
+  prunePresetsForSites,
+} from '../domain/search-presets';
+import { isNewerVersion, shouldAutoCheckUpdate } from '../domain/update-check';
+import { fetchLatestRelease, loadUpdateCache, saveUpdateCache } from '../browser/update-gateway';
 import { parseSearchQuery } from '../domain/search-match';
 import {
   DEFAULT_LEDGER_SORT,
@@ -76,7 +89,7 @@ import {
   toOriginPattern,
 } from '../browser/chrome-gateway';
 import { contextForTab, listSiteTabs } from '../browser/tab-context';
-import { nativeHttpExecutor, nativeMessagingSupported, runNativeSelfTest } from '../browser/native-gateway';
+import { createNativeHttpExecutor, nativeHttpExecutor, nativeMessagingSupported, runNativeSelfTest } from '../browser/native-gateway';
 import type { SiteTab } from '../browser/tab-context';
 import {
   collectBrowserEntries,
@@ -139,18 +152,45 @@ function isPiggoApiUrl(url: string): boolean {
   }
 }
 
-const siteHttp: HttpExecutor = async (url, init) => {
-  if (nativeSiteHttp) {
-    try {
-      // Lab API is a separate Bearer-only channel; never forward Safari cookies.
-      if (isPiggoApiUrl(url)) return await nativeHttpExecutor(url, { ...init, credentials: 'omit' });
-      return await nativeHttpExecutor(url, init);
-    } catch {
-      // native 传输失败，回退 window fetch
+function isNativeBridgeUnavailableError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /nativeMessaging|native messaging|host not found|unsupported/i.test(message);
+}
+
+function createSiteHttp(timeoutMs = 20000): HttpExecutor {
+  const nativeExec = timeoutMs === 20000 ? nativeHttpExecutor : createNativeHttpExecutor(timeoutMs);
+  return async (url, init) => {
+    if (nativeSiteHttp) {
+      try {
+        // Lab API is a separate Bearer-only channel; never forward Safari cookies.
+        if (isPiggoApiUrl(url)) return await nativeExec(url, { ...init, credentials: 'omit' });
+        return await nativeExec(url, init);
+      } catch (error) {
+        // 仅当 native 通道本身不可用时回退 window fetch；远端超时/断网直接抛出，避免白白再等一轮超时
+        if (!isNativeBridgeUnavailableError(error)) throw error;
+      }
     }
-  }
-  return httpExecutor(url, init);
-};
+    return httpExecutor(url, init);
+  };
+}
+
+const siteHttp: HttpExecutor = createSiteHttp(20000);
+/** 会话内各站点最近一次检索/读取响应耗时（毫秒）；失败/超时记高惩罚值，用于下次优先调度快站 */
+const siteLatencyMs = new Map<string, number>();
+
+function recordSiteLatency(siteId: string, elapsedMs: number): void {
+  const prev = siteLatencyMs.get(siteId);
+  siteLatencyMs.set(siteId, prev == null ? elapsedMs : Math.round(prev * 0.4 + elapsedMs * 0.6));
+}
+
+function prioritizeFastSites<T extends { id: string }>(targets: T[]): T[] {
+  if (siteLatencyMs.size === 0) return targets;
+  return [...targets].sort((a, b) => {
+    const scoreA = siteLatencyMs.get(a.id) ?? 5000;
+    const scoreB = siteLatencyMs.get(b.id) ?? 5000;
+    return scoreA - scoreB;
+  });
+}
 
 const rootElement = document.querySelector<HTMLElement>('#window-app');
 if (!rootElement) throw new Error('Window root is missing');
@@ -162,6 +202,7 @@ const SEARCH_CACHE_KEY = 'pocketEvo.lastSearch.v9'; // v9：修正剧集分组�
 const SEARCH_HISTORY_KEY = 'pocketEvo.searchHistory';
 const THEME_KEY = 'pocketEvo.theme';
 const GLASS_KEY = 'pocketEvo.glassEnabled';
+const GLASS_CONFIG_KEY = 'pocketEvo.glassConfig';
 const NAV_KEY = 'pocketEvo.navHidden';
 /** 搜索站点勾选结果（id 数组）：刷新 / 重开窗口后仍是上次勾的那些站，
  *  全选时存 null（等价于「全部启用站点」，站点库变动时自动跟随） */
@@ -177,7 +218,10 @@ const SEARCH_SITE_SORT_KEYS: SiteSortKey[] = ['default', 'name', 'address', 'typ
 /** 一键读取列表只支持 名称 / 导入时间 两种排序，持久化脏值回落默认 */
 const READ_SORT_KEYS: SiteSortKey[] = ['name', 'created'];
 const SEARCH_HISTORY_CAP = 8;
-const READ_CONCURRENCY = 4;
+const READ_CONCURRENCY = 6;
+/** 站点读取单次请求超时与单站硬超时（避免个别慢站拖垮整批读取） */
+const READ_REQ_TIMEOUT_MS = 10000;
+const READ_SITE_HARD_TIMEOUT_MS = 18000;
 const PROBE_CONCURRENCY = 4;
 /** 站点详情页失败重试前的退避（ms） */
 const DETAIL_RETRY_DELAY = 1200;
@@ -309,11 +353,90 @@ function setTheme(theme: ThemeId): void {
   paint();
 }
 
+let versionTapCount = 0;
+let versionTapTimer: ReturnType<typeof setTimeout> | null = null;
+
+function handleVersionTap(): void {
+  versionTapCount += 1;
+  if (versionTapTimer) clearTimeout(versionTapTimer);
+  if (versionTapCount >= 5) {
+    versionTapCount = 0;
+    versionTapTimer = null;
+    state.nativeDebugUnlocked = true;
+    state.section = 'settings';
+    state.settingsTab = 'native';
+    setMessage('已解锁开发者诊断（Native 自检）');
+    paint();
+    return;
+  }
+  versionTapTimer = setTimeout(() => {
+    versionTapCount = 0;
+    versionTapTimer = null;
+  }, 1800);
+}
+
+async function checkForUpdates(manual: boolean): Promise<void> {
+  if (state.updateBusy) return;
+  state.updateBusy = true;
+  if (manual) state.updateError = null;
+  if (manual) paint();
+  const isSafari = isSafariBrowser(navigator.userAgent);
+  const outcome = await fetchLatestRelease(isSafari);
+  state.updateBusy = false;
+  if (outcome.ok) {
+    state.updateCheckedAt = Date.now();
+    state.updateInfo = outcome.latest;
+    state.updateError = null;
+    await saveUpdateCache({
+      checkedAt: state.updateCheckedAt,
+      latest: state.updateInfo,
+      dismissedVersion: state.updateDismissedVersion,
+    });
+    if (manual) {
+      const current = chrome.runtime?.getManifest?.().version ?? '';
+      if (isNewerVersion(outcome.latest?.version, current)) {
+        setMessage(`发现新版本 v${outcome.latest!.version}`);
+      } else {
+        setMessage(`当前已是最新版本（v${current}）`);
+      }
+    }
+  } else if (manual) {
+    state.updateError = outcome.error ?? '检查更新失败';
+  }
+  paint();
+}
+
+function dismissUpdate(): void {
+  if (!state.updateInfo) return;
+  state.updateDismissedVersion = state.updateInfo.version;
+  void saveUpdateCache({
+    checkedAt: state.updateCheckedAt,
+    latest: state.updateInfo,
+    dismissedVersion: state.updateDismissedVersion,
+  });
+  paint();
+}
+
+function applyGlassConfig(config: GlassConfig): void {
+  const vars = glassCssVars(config);
+  for (const [name, value] of Object.entries(vars)) {
+    document.documentElement.style.setProperty(name, value);
+  }
+}
+
 function setGlassEnabled(enabled: boolean): void {
   state.glassEnabled = enabled;
   document.documentElement.dataset.glass = enabled ? 'on' : 'off';
+  applyGlassConfig(state.glassConfig);
   void chrome.storage.local.set({ [GLASS_KEY]: enabled }).catch(() => undefined);
   paint();
+}
+
+function setGlassConfig(next: GlassConfig, rerender = true): void {
+  state.glassConfig = normalizeGlassConfig(next);
+  applyGlassConfig(state.glassConfig);
+  void chrome.storage.local.set({ [GLASS_CONFIG_KEY]: state.glassConfig }).catch(() => undefined);
+  if (rerender) paint();
 }
 
 /** 搜索站点选择器排序：写 state 并持久化，立即重绘 */
@@ -331,6 +454,11 @@ function persistSearchSiteIds(): void {
   void chrome.storage.local.set({ [SEARCH_SITE_IDS_KEY]: state.searchSiteIds }).catch(() => undefined);
 }
 
+/** 搜索站点自定义分组持久化 */
+function persistSearchSitePresets(): void {
+  void chrome.storage.local.set({ [SEARCH_SITE_PRESETS_KEY]: state.searchSitePresets }).catch(() => undefined);
+}
+
 /** 从存储恢复勾选结果：丢弃已删除 / 已停用的站点 id；剩下的等于全部启用站点时
  *  归一成 null（与界面上「全部」一致，避免站点增删后选择范围悄悄漂移） */
 function restoreSearchSiteIds(stored: unknown, enabledIds: string[]): void {
@@ -338,6 +466,10 @@ function restoreSearchSiteIds(stored: unknown, enabledIds: string[]): void {
   const ids = stored.filter((item): item is string => typeof item === 'string');
   const kept = enabledIds.filter((id) => ids.includes(id));
   state.searchSiteIds = kept.length === enabledIds.length ? null : kept;
+}
+
+function isMobileLayout(): boolean {
+  return window.innerWidth <= 680 || document.documentElement.dataset.platform === 'ios-app';
 }
 
 let searchPushPosition: { hit: SearchHit; anchorX: number; anchorY: number } | null = null;
@@ -364,6 +496,8 @@ function paint(): void {
   syncSearchPushPortal();
   wire();
   bindMediaImages(root);
+  const pushPortal = document.querySelector<HTMLElement>('[data-search-push-portal]');
+  if (pushPortal) bindMediaImages(pushPortal);
   positionSearchPushShade();
   if (focusKey) {
     const next = root.querySelector<HTMLInputElement>(`[data-focus-key="${focusKey}"]`);
@@ -404,8 +538,14 @@ function positionSearchPushShade(): void {
   const shade = document.querySelector<HTMLElement>('[data-search-push-portal]');
   const main = root.querySelector<HTMLElement>('.win-main');
   const panel = shade?.querySelector<HTMLElement>('.search-push-panel');
+  if (!shade || !panel) return;
+  if (isMobileLayout()) {
+    shade.removeAttribute('style');
+    panel.removeAttribute('style');
+    return;
+  }
   const saved = searchPushPosition;
-  if (!shade || !main || !panel || !saved) return;
+  if (!main || !saved) return;
   const bounds = main.getBoundingClientRect();
   if (!bounds.width || !bounds.height) return;
   const opener = [...root.querySelectorAll<HTMLElement>('[data-search-download]')]
@@ -516,12 +656,14 @@ async function boot(): Promise<void> {
   try {
     // 清理旧版「content script + 持久化标志」方案的残留标志，避免缓存的旧 visit.js 继续据此到处注入返回按钮
     void chrome.storage.local.remove('pocketEvo.returnHint').catch(() => undefined);
-    const stored = await chrome.storage.local.get([FLOAT_KEY, PENDING_KEY, SEARCH_CACHE_KEY, SEARCH_HISTORY_KEY, THEME_KEY, GLASS_KEY, NAV_KEY, SEARCH_SITE_SORT_KEY, SEARCH_SITE_IDS_KEY, SEARCH_PERF_KEY, READ_SORT_KEY]);
+    const stored = await chrome.storage.local.get([FLOAT_KEY, PENDING_KEY, SEARCH_CACHE_KEY, SEARCH_HISTORY_KEY, THEME_KEY, GLASS_KEY, GLASS_CONFIG_KEY, NAV_KEY, SEARCH_SITE_SORT_KEY, SEARCH_SITE_IDS_KEY, SEARCH_SITE_PRESETS_KEY, SEARCH_PERF_KEY, READ_SORT_KEY]);
     state.downloader.floatButton = stored[FLOAT_KEY] !== false;
     state.theme = stored[THEME_KEY] === 'light' || stored[THEME_KEY] === 'dark' ? stored[THEME_KEY] : 'system';
     applyTheme(state.theme);
     state.glassEnabled = stored[GLASS_KEY] !== false;
+    state.glassConfig = normalizeGlassConfig(stored[GLASS_CONFIG_KEY]);
     document.documentElement.dataset.glass = state.glassEnabled ? 'on' : 'off';
+    applyGlassConfig(state.glassConfig);
     state.navHidden = stored[NAV_KEY] === true;
     const pending = stored[PENDING_KEY] as { base64?: string; filename?: string; host?: string } | undefined;
     if (pending?.base64) {
@@ -533,7 +675,14 @@ async function boot(): Promise<void> {
     if (Array.isArray(cache?.hits)) {
       state.searchCompleted = true;
       state.searchKeyword = cache.keyword ?? '';
-      state.searchHits = cache.hits;
+      state.searchHits = cache.hits.map((hit) => {
+        const normalized = normalizeResolution(hit.resolution);
+        if (normalized === hit.resolution) return hit;
+        const resolved = normalized
+          ?? extractFacets(hit.title).resolution
+          ?? (hit.subtitleText ? extractFacets(hit.subtitleText).resolution : undefined);
+        return { ...hit, resolution: resolved };
+      });
       state.searchErrors = Array.isArray(cache.errors) ? cache.errors : [];
       // 未指定 section 时，有上次搜索结果就直接落在搜索页：避免用户重开窗口以为结果丢了又搜一遍
       if (!section && cache.hits.length > 0) state.section = 'search';
@@ -545,6 +694,11 @@ async function boot(): Promise<void> {
     state.searchPerf = normalizeSearchPerf(stored[SEARCH_PERF_KEY]);
     // 搜索站点勾选：刷新 / 重开窗口后保持上次勾选的站点（删掉的站自动剔除）
     restoreSearchSiteIds(stored[SEARCH_SITE_IDS_KEY], sites.filter((site) => site.enabled).map((site) => site.id));
+    // 搜索站点自定义分组：丢弃已删除站点的残留引用
+    state.searchSitePresets = normalizeSearchPresets(
+      stored[SEARCH_SITE_PRESETS_KEY],
+      new Set(sites.map((site) => site.id)),
+    );
     // 站点选择器排序：用户按名称/时间排过一次，重开插件仍是这个顺序（存脏数据时回落默认）
     const sortPref = stored[SEARCH_SITE_SORT_KEY] as { key?: unknown; desc?: unknown } | undefined;
     if (typeof sortPref?.key === 'string' && SEARCH_SITE_SORT_KEYS.includes(sortPref.key as SiteSortKey)) {
@@ -570,6 +724,16 @@ async function boot(): Promise<void> {
     && !group.hits.some(hit => !!hit.seriesInfo?.doubanRating)
     && !firstSeasonHits(group).some(hit => !!hit.doubanRating));
   if (missingCachedRating) void hydrateSeriesHeaders(state.searchHits).then(persistSearchCache).catch(() => undefined);
+  // 启动后静默读取更新缓存，每 24 小时最多自动检查一次 GitHub Releases
+  void loadUpdateCache().then((cached) => {
+    state.updateInfo = cached.latest;
+    state.updateCheckedAt = cached.checkedAt;
+    state.updateDismissedVersion = cached.dismissedVersion;
+    paint();
+    if (shouldAutoCheckUpdate(cached.checkedAt)) {
+      void checkForUpdates(false);
+    }
+  });
 }
 
 /* ---------- 站点列表 ---------- */
@@ -600,6 +764,13 @@ function deleteSite(id: string): void {
     state.searchSiteIds = kept.length === state.searchSiteIds.length ? state.searchSiteIds : (kept.length === 0 ? null : kept);
     persistSearchSiteIds();
   }
+  // 同步清理自定义分组中对已删除站点的引用
+  const prunedPresets = prunePresetsForSites(state.searchSitePresets, state.sites);
+  if (prunedPresets.length !== state.searchSitePresets.length
+    || prunedPresets.some((p, idx) => p.siteIds.length !== state.searchSitePresets[idx]?.siteIds.length)) {
+    state.searchSitePresets = prunedPresets;
+    persistSearchSitePresets();
+  }
   persistSites();
   setMessage('已删除站点');
   paint();
@@ -625,19 +796,34 @@ function readVerdict(stats: SiteStats): { ok: boolean; message: string } {
   return { ok: true, message: stats.seedingCount != null ? `读取成功 · 做种 ${stats.seedingCount} 个` : '读取成功' };
 }
 
+/** 单站读取硬超时兜底：防止个别站点多轮重试或响应挂起占死并发槽位 */
+function withHardTimeout<T>(promise: Promise<T>, ms: number, label = '读取超时'): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label}（>${Math.round(ms / 1000)}s）`)), ms);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
 async function readOne(id: string): Promise<void> {
   const site = state.sites.find((item) => item.id === id);
   if (!site || state.read.busy) return;
   state.read.busy = true;
   state.read.current = site.id;
   paint();
+  const readHttp = createSiteHttp(READ_REQ_TIMEOUT_MS);
+  const startedAt = Date.now();
   try {
-    site.stats = await fetchSiteStats(site, siteHttp);
+    site.stats = await withHardTimeout(fetchSiteStats(site, readHttp), READ_SITE_HARD_TIMEOUT_MS);
+    recordSiteLatency(site.id, Date.now() - startedAt);
     const verdict = readVerdict(site.stats);
     state.read.results[id] = verdict;
     site.lastRead = { ok: verdict.ok, message: verdict.message, at: Date.now() };
     persistSites();
   } catch (error) {
+    recordSiteLatency(site.id, Date.now() - startedAt);
     const message = error instanceof Error ? error.message : '读取失败';
     state.read.results[id] = { ok: false, message };
     site.lastRead = { ok: false, message, at: Date.now() };
@@ -701,7 +887,7 @@ async function runSearchTerm(keyword: string, note?: string): Promise<void> {
   rememberSearch(keyword);
   state.searchBusy = true;
   state.searchCompleted = false;
-  state.searchProgress = { done: 0, total: targets.length, lastSiteId: null };
+  state.searchProgress = { done: 0, total: targets.length, lastSiteId: null, hitCount: 0 };
   state.searchHits = [];
   state.searchErrors = [];
   state.searchOutcomes = [];
@@ -728,25 +914,59 @@ async function runSearchTerm(keyword: string, note?: string): Promise<void> {
         : '未设置 TMDB API Key，无法把 IMDb 编号换成片名；请在「设置」填写，或直接用片名搜索';
     }
     const recheck = term === keyword ? keyword : `${term} ${keyword}`;
-    const progressiveHits = new Map<string, SearchHit[]>();
-    const progressiveOutcomes = new Map<string, { siteId: string; hits: number; error: string | null }>();
-    const { hits, errors, outcomes } = await searchSites(targets, term, siteHttp, recheck, {
+    const timeoutMs = state.searchPerf.siteTimeoutSec * 1000;
+    const searchHttp = createSiteHttp(timeoutMs);
+    const orderedTargets = prioritizeFastSites(targets);
+    const startedAt = Date.now();
+    let backgroundHitCount = 0;
+    let progressFrameQueued = false;
+    /** 仅原地更新进度条文本与宽度，不触发整页重绘，避免每完成一个站点就闪烁跳动 */
+    const updateSearchProgressDom = (): void => {
+      const progress = state.searchProgress;
+      if (!state.searchBusy || !progress) return;
+      const box = root.querySelector<HTMLElement>('[data-search-progress]');
+      if (!box) return;
+      const percent = progress.total > 0 ? Math.round(progress.done / progress.total * 100) : 0;
+      const titleEl = box.querySelector<HTMLElement>('[data-search-progress-title]');
+      const countEl = box.querySelector<HTMLElement>('[data-search-progress-count]');
+      const trackEl = box.querySelector<HTMLElement>('[data-search-progress-track]');
+      const fillEl = box.querySelector<HTMLElement>('[data-search-progress-fill]');
+      const metaEl = box.querySelector<HTMLElement>('[data-search-progress-meta]');
+      if (titleEl) titleEl.textContent = progress.done === 0 ? '正在后台并发搜索' : '正在后台搜索站点';
+      if (countEl) countEl.textContent = `${progress.done}/${progress.total}`;
+      if (trackEl) trackEl.setAttribute('aria-valuenow', String(progress.done));
+      if (fillEl) fillEl.style.width = `${percent}%`;
+      if (metaEl) {
+        const lastSite = progress.lastSiteId ? state.sites.find((site) => site.id === progress.lastSiteId)?.name : null;
+        metaEl.textContent = `${lastSite ? `最近完成：${lastSite}` : '正在连接所选站点'} · 已在后台汇总 ${progress.hitCount ?? 0} 条资源，完成后统一展示`;
+      }
+    };
+    const scheduleProgressUpdate = (): void => {
+      if (typeof requestAnimationFrame !== 'function') {
+        updateSearchProgressDom();
+        return;
+      }
+      if (progressFrameQueued) return;
+      progressFrameQueued = true;
+      requestAnimationFrame(() => {
+        progressFrameQueued = false;
+        updateSearchProgressDom();
+      });
+    };
+    const { hits, errors, outcomes } = await searchSites(orderedTargets, term, searchHttp, recheck, {
       concurrency: state.searchPerf.siteConcurrency,
-      timeoutMs: state.searchPerf.siteTimeoutSec * 1000,
+      timeoutMs,
       onProgress: (progress) => {
-        progressiveHits.set(progress.siteId, progress.hits);
-        progressiveOutcomes.set(progress.siteId, {
-          siteId: progress.siteId,
-          hits: progress.hits.length,
-          error: progress.error,
-        });
-        state.searchProgress = { done: progress.done, total: progress.total, lastSiteId: progress.siteId };
-        state.searchHits = [...progressiveHits.values()].flat();
-        state.searchOutcomes = [...progressiveOutcomes.values()];
-        state.searchErrors = [...progressiveOutcomes.values()]
-          .filter((outcome) => outcome.error)
-          .map((outcome) => ({ siteId: outcome.siteId, message: outcome.error! }));
-        paint();
+        const elapsed = Math.max(1, Date.now() - startedAt);
+        siteLatencyMs.set(progress.siteId, progress.error ? 60000 + elapsed : elapsed);
+        backgroundHitCount += progress.hits.length;
+        state.searchProgress = {
+          done: progress.done,
+          total: progress.total,
+          lastSiteId: progress.siteId,
+          hitCount: backgroundHitCount,
+        };
+        scheduleProgressUpdate();
       },
     });
     state.searchHits = hits;
@@ -1075,7 +1295,7 @@ async function hydrateMedia(hits: SearchHit[], loadMore = false): Promise<void> 
   if (groups.length === 0) return;
   const queue = groups.map((group) => ({ group, links: group.hits.map((hit) => hit.link) }));
   state.mediaBusy = [...state.mediaBusy, ...queue.flatMap((item) => item.links)];
-  paint();
+  if (loadMore) paint();
   const worker = async (): Promise<void> => {
     for (;;) {
       const task = queue.shift();
@@ -1084,7 +1304,6 @@ async function hydrateMedia(hits: SearchHit[], loadMore = false): Promise<void> 
         await hydrateGroup(task.group);
       } finally {
         state.mediaBusy = state.mediaBusy.filter((link) => !task.links.includes(link));
-        paint();
       }
     }
   };
@@ -1117,10 +1336,8 @@ async function hydrateSeriesHeaders(hits: SearchHit[]): Promise<void> {
         state.tmdbKey ? tmdbLookup(state.tmdbKey, title) : Promise.resolve(null),
       ]);
       info = mergeMediaInfo({}, douban, tmdb?.mediaType === 'tv' ? tmdb : null, { mediaType: 'tv', season: 1, seasonPack: true });
-      // 第一季评分先显示，外部影评站超时不拖住已取到的豆瓣资料。
       if (hasMediaInfo(info)) {
         for (const hit of group.hits) hit.seriesInfo = info;
-        paint();
       }
       const query = { title, year: Number(douban?.year ?? tmdb?.year) || undefined, mediaType: 'tv' as const };
       const [imdb, external] = await Promise.all([imdbLookup(query), fetchExternalRatings(query)]);
@@ -1130,7 +1347,6 @@ async function hydrateSeriesHeaders(hits: SearchHit[]): Promise<void> {
       if (hasMediaInfo(info)) hit.seriesInfo = info;
       hit.seriesInfoChecked = true;
     }
-    paint();
   }
 }
 
@@ -1382,10 +1598,16 @@ function probeSelectAll(): void {
 
 /* ---------- 一键读取 ---------- */
 
-async function readAll(): Promise<void> {
-  const readable = state.sites.filter((site) => site.enabled);
-  const picked = new Set(state.readPicked ?? readable.map((site) => site.id));
-  const targets = readable.filter((site) => picked.has(site.id));
+let readPaintRaf = 0;
+function scheduleReadPaint(): void {
+  if (readPaintRaf) return;
+  readPaintRaf = requestAnimationFrame(() => {
+    readPaintRaf = 0;
+    paint();
+  });
+}
+
+async function readSiteTargets(targets: StoredSite[], doneMessage: string): Promise<void> {
   if (targets.length === 0 || state.read.busy) return;
   state.read.busy = true;
   state.read.done = 0;
@@ -1394,33 +1616,64 @@ async function readAll(): Promise<void> {
   state.read.results = {};
   setMessage(null);
   paint();
-  const queue = [...targets];
+  const readHttp = createSiteHttp(READ_REQ_TIMEOUT_MS);
+  const queue = prioritizeFastSites([...targets]);
+  let sincePersist = 0;
   const worker = async (): Promise<void> => {
     for (;;) {
       const site = queue.shift();
       if (!site) return;
       state.read.current = site.id;
-      paint();
+      scheduleReadPaint();
+      const startedAt = Date.now();
       try {
-        site.stats = await fetchSiteStats(site, siteHttp);
+        site.stats = await withHardTimeout(fetchSiteStats(site, readHttp), READ_SITE_HARD_TIMEOUT_MS);
+        recordSiteLatency(site.id, Date.now() - startedAt);
         const verdict = readVerdict(site.stats);
         state.read.results[site.id] = verdict;
         site.lastRead = { ok: verdict.ok, message: verdict.message, at: Date.now() };
       } catch (error) {
+        recordSiteLatency(site.id, Date.now() - startedAt);
         const message = error instanceof Error ? error.message : '读取失败';
         state.read.results[site.id] = { ok: false, message };
         site.lastRead = { ok: false, message, at: Date.now() };
       }
       state.read.done += 1;
-      paint();
+      sincePersist += 1;
+      if (sincePersist >= 5) {
+        sincePersist = 0;
+        persistSites();
+      }
+      scheduleReadPaint();
     }
   };
   await Promise.all(Array.from({ length: Math.min(READ_CONCURRENCY, targets.length) }, worker));
+  if (readPaintRaf) {
+    cancelAnimationFrame(readPaintRaf);
+    readPaintRaf = 0;
+  }
   state.read.busy = false;
   state.read.current = null;
   persistSites();
-  setMessage('一键读取完成，弹窗统计已更新');
+  setMessage(doneMessage);
   paint();
+}
+
+async function readAll(): Promise<void> {
+  const readable = state.sites.filter((site) => site.enabled);
+  const picked = new Set(state.readPicked ?? readable.map((site) => site.id));
+  const targets = readable.filter((site) => picked.has(site.id));
+  await readSiteTargets(targets, '一键读取完成，弹窗统计已更新');
+}
+
+async function readStale(): Promise<void> {
+  const targets = state.sites.filter((site) => isSiteStaleForRead(site));
+  if (targets.length === 0) {
+    setMessage('所有启用站点均在 12 小时内已成功读取，无需补读');
+    paint();
+    return;
+  }
+  await readSiteTargets(targets, `补读完成（共 ${targets.length} 个站点），弹窗统计已更新`);
 }
 
 /* ---------- 扫码 / 手动添加 ---------- */
@@ -1710,16 +1963,19 @@ function startSearchPush(hit: SearchHit, opener: HTMLElement): void {
   if (!state.downloader.servers.length) {
     state.section = 'settings';
     state.settingsTab = 'downloader';
-    setMessage('请先添加下载器，再点击资源左侧的 [DL]');
+    setMessage('请先添加下载器，再选择资源下载');
     paint();
     return;
   }
-  const server = defaultDownloader(state.downloader.servers);
-  const directory = server ? defaultDownloadDirectory(server) : null;
+  const mobile = isMobileLayout();
+  const strictServer = defaultDownloader(state.downloader.servers);
+  const strictDirectory = strictServer ? defaultDownloadDirectory(strictServer) : null;
+  const server = strictServer ?? state.downloader.servers[0];
+  const directory = strictDirectory ?? (server?.defaultDirectory?.trim() ?? '');
   const rect = opener.getBoundingClientRect();
   searchPushPosition = { hit, anchorX: rect.left + rect.width / 2, anchorY: rect.top + rect.height / 2 };
   state.searchPush = { hit, serverId: server?.id ?? '', directory, busy: false, error: null };
-  if (server && directory !== null) void pushSearchResult();
+  if (!mobile && strictServer && strictDirectory !== null) void pushSearchResult();
   else paint();
 }
 
@@ -1865,6 +2121,18 @@ function restoreFullBackup(storage: Record<string, unknown>, secrets: Record<str
     .map((server) => ({ ...server, ...(downloaderSecrets[server.id] ?? {}) }));
   const sitesMerged = mergeSitesById(state.sites, incomingSites);
   const serversMerged = mergeServersById(state.downloader.servers, incomingServers);
+  const incomingPresets = normalizeSearchPresets(
+    restore[SEARCH_SITE_PRESETS_KEY],
+    new Set(sitesMerged.sites.map((site) => site.id)),
+  );
+  if (incomingPresets.length > 0 || state.searchSitePresets.length > 0) {
+    const mergedPresets = prunePresetsForSites(
+      mergeSearchPresets(state.searchSitePresets, incomingPresets),
+      sitesMerged.sites,
+    );
+    restore[SEARCH_SITE_PRESETS_KEY] = mergedPresets;
+    state.searchSitePresets = mergedPresets;
+  }
   restore[SITE_STORAGE_KEY] = serializeStoredSites(sitesMerged.sites);
   restore[DOWNLOADER_STORAGE_KEY] = serializeServers(serversMerged.servers);
   return {
@@ -1940,6 +2208,9 @@ function clearAll(): void {
   state.searchHits = [];
   state.searchErrors = [];
   state.searchOutcomes = [];
+  state.searchSitePresets = [];
+  state.lastAppliedPresetId = null;
+  persistSearchSitePresets();
   persistSites();
   persistServers();
   setMessage('已清空数据');
@@ -2020,6 +2291,8 @@ function wireSitesList(): void {
     });
   root.querySelector<HTMLElement>('[data-action="goto-import"]')
     ?.addEventListener('click', () => { state.sitesTab = 'import'; paint(); });
+  root.querySelector<HTMLElement>('[data-action="read-stale"]')
+    ?.addEventListener('click', () => { void readStale(); });
   root.querySelector<HTMLElement>('[data-action="read-enabled-all"]')
     ?.addEventListener('click', () => {
       state.readPicked = state.sites.filter((site) => site.enabled).map((site) => site.id);
@@ -2139,18 +2412,33 @@ function wireSiteScrollRail(): void {
 
 function wireSearch(): void {
   for (const button of root.querySelectorAll<HTMLButtonElement>('[data-search-download]')) {
-    button.addEventListener('click', () => {
+    button.addEventListener('click', (event) => {
+      event.stopPropagation();
       const hit = state.searchHits.find((item) => item.link === button.dataset.searchDownload && item.siteId === button.dataset.downloadSite);
       if (hit) startSearchPush(hit, button);
     });
   }
+  for (const row of root.querySelectorAll<HTMLElement>('.ledger-row[data-ledger-hit-link]')) {
+    row.addEventListener('click', (event) => {
+      if (!isMobileLayout()) return;
+      event.preventDefault();
+      const hit = state.searchHits.find((item) => item.link === row.dataset.ledgerHitLink && item.siteId === row.dataset.ledgerHitSite);
+      if (hit) startSearchPush(hit, row);
+    });
+  }
   const pushDialog = document.querySelector<HTMLElement>('[data-search-push-portal]');
+  pushDialog?.addEventListener('click', (event) => {
+    if (event.target === pushDialog && !state.searchPush?.busy) {
+      state.searchPush = null;
+      paint();
+    }
+  });
   pushDialog?.querySelector<HTMLSelectElement>('[data-search-push-server]')?.addEventListener('change', (event) => {
     const pending = state.searchPush;
     if (!pending || pending.busy) return;
     pending.serverId = (event.target as HTMLSelectElement).value;
     const server = state.downloader.servers.find((item) => item.id === pending.serverId);
-    pending.directory = server ? defaultDownloadDirectory(server) : null;
+    pending.directory = server ? (defaultDownloadDirectory(server) ?? server.defaultDirectory?.trim() ?? '') : '';
     pending.error = null;
     paint();
   });
@@ -2204,6 +2492,144 @@ function wireSearch(): void {
   }
   root.querySelector<HTMLElement>('[data-action="toggle-search-sites"]')
     ?.addEventListener('click', () => { state.searchSitesOpen = !state.searchSitesOpen; paint(); });
+  // 搜索站点自定义分组：切换 / 新建 / 重命名 / 更新 / 删除 / 按标签一键生成
+  for (const button of root.querySelectorAll<HTMLButtonElement>('[data-action="apply-site-preset"]')) {
+    button.addEventListener('click', () => {
+      const presetId = button.dataset.presetId ?? '';
+      const enabledIds = state.sites.filter((site) => site.enabled).map((site) => site.id);
+      if (!presetId) {
+        state.searchSiteIds = null;
+        state.lastAppliedPresetId = null;
+        state.searchSiteTag = '';
+      } else {
+        const preset = state.searchSitePresets.find((item) => item.id === presetId);
+        if (!preset) return;
+        const effective = effectivePresetSiteIds(preset, enabledIds);
+        state.searchSiteIds = effective.length === enabledIds.length ? null : effective;
+        state.lastAppliedPresetId = preset.id;
+        state.searchSiteTag = '';
+      }
+      persistSearchSiteIds();
+      paint();
+    });
+  }
+  root.querySelector<HTMLElement>('[data-action="start-save-preset"]')
+    ?.addEventListener('click', () => {
+      state.searchPresetEditing = { mode: 'create', name: '' };
+      paint();
+      root.querySelector<HTMLInputElement>('[data-preset-name-input]')?.focus();
+    });
+  for (const button of root.querySelectorAll<HTMLButtonElement>('[data-action="rename-site-preset"]')) {
+    button.addEventListener('click', (event) => {
+      event.stopPropagation();
+      const presetId = button.dataset.presetId ?? '';
+      const preset = state.searchSitePresets.find((item) => item.id === presetId);
+      if (!preset) return;
+      state.searchPresetEditing = { mode: 'rename', presetId: preset.id, name: preset.name };
+      paint();
+      const input = root.querySelector<HTMLInputElement>('[data-preset-name-input]');
+      input?.focus();
+      input?.select();
+    });
+  }
+  const commitPresetEdit = (): void => {
+    const editing = state.searchPresetEditing;
+    if (!editing) return;
+    const name = editing.name.trim().slice(0, 24);
+    if (!name) {
+      setMessage('请输入分组名称');
+      paint();
+      return;
+    }
+    if (editing.mode === 'rename' && editing.presetId) {
+      const target = state.searchSitePresets.find((item) => item.id === editing.presetId);
+      if (target) {
+        target.name = name;
+        persistSearchSitePresets();
+        setMessage(`已将分组重命名为「${name}」`);
+      }
+    } else {
+      const selected = selectedSearchSites(state).map((site) => site.id);
+      if (selected.length === 0) {
+        setMessage('请先至少勾选 1 个站点再保存分组');
+        paint();
+        return;
+      }
+      const existingByName = state.searchSitePresets.find((item) => item.name.toLowerCase() === name.toLowerCase());
+      if (existingByName) {
+        existingByName.siteIds = selected;
+        state.lastAppliedPresetId = existingByName.id;
+        setMessage(`已更新分组「${name}」（${selected.length} 站）`);
+      } else {
+        const created = { id: createPresetId(), name, siteIds: selected };
+        state.searchSitePresets = [...state.searchSitePresets, created];
+        state.lastAppliedPresetId = created.id;
+        setMessage(`已保存分组「${name}」（${selected.length} 站）`);
+      }
+      persistSearchSitePresets();
+    }
+    state.searchPresetEditing = null;
+    paint();
+  };
+  const presetInput = root.querySelector<HTMLInputElement>('[data-preset-name-input]');
+  presetInput?.addEventListener('input', () => {
+    if (state.searchPresetEditing) state.searchPresetEditing.name = presetInput.value;
+  });
+  presetInput?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      commitPresetEdit();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      state.searchPresetEditing = null;
+      paint();
+    }
+  });
+  root.querySelector<HTMLElement>('[data-action="confirm-save-preset"]')
+    ?.addEventListener('click', commitPresetEdit);
+  root.querySelector<HTMLElement>('[data-action="cancel-save-preset"]')
+    ?.addEventListener('click', () => {
+      state.searchPresetEditing = null;
+      paint();
+    });
+  for (const button of root.querySelectorAll<HTMLButtonElement>('[data-action="update-site-preset"]')) {
+    button.addEventListener('click', () => {
+      const presetId = button.dataset.presetId ?? '';
+      const preset = state.searchSitePresets.find((item) => item.id === presetId);
+      const selected = selectedSearchSites(state).map((site) => site.id);
+      if (!preset || selected.length === 0) return;
+      preset.siteIds = selected;
+      persistSearchSitePresets();
+      setMessage(`已将当前 ${selected.length} 个站点保存到分组「${preset.name}」`);
+      paint();
+    });
+  }
+  for (const button of root.querySelectorAll<HTMLButtonElement>('[data-action="delete-site-preset"]')) {
+    button.addEventListener('click', (event) => {
+      event.stopPropagation();
+      const presetId = button.dataset.presetId ?? '';
+      const preset = state.searchSitePresets.find((item) => item.id === presetId);
+      if (!preset) return;
+      state.searchSitePresets = state.searchSitePresets.filter((item) => item.id !== presetId);
+      if (state.lastAppliedPresetId === presetId) state.lastAppliedPresetId = null;
+      persistSearchSitePresets();
+      setMessage(`已删除分组「${preset.name}」`);
+      paint();
+    });
+  }
+  root.querySelector<HTMLElement>('[data-action="auto-generate-presets"]')
+    ?.addEventListener('click', () => {
+      const generated = generatePresetsFromTags(state.sites);
+      if (generated.length === 0) {
+        setMessage('当前启用站点暂无分类标签，请先手动勾选站点后点击「+ 保存当前分组」');
+        paint();
+        return;
+      }
+      state.searchSitePresets = mergeSearchPresets(state.searchSitePresets, generated);
+      persistSearchSitePresets();
+      setMessage(`已按站点标签生成 ${generated.length} 个常用分组`);
+      paint();
+    });
   // 全选/清空只作用于当前可见（过滤+排序后）的站点：带查找词时不该静默改到看不见的站
   const applyVisibleSelection = (mode: 'all' | 'none'): void => {
     const enabledIds = state.sites.filter((site) => site.enabled).map((site) => site.id);
@@ -2361,6 +2787,10 @@ function wireSearch(): void {
   }
   for (const link of root.querySelectorAll<HTMLAnchorElement>('a.hit-title')) {
     link.addEventListener('click', (event) => {
+      if (isMobileLayout()) {
+        event.preventDefault();
+        return;
+      }
       if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
       openSite(link.href);
@@ -2459,6 +2889,8 @@ function wireImport(): void {
 function wireReadAll(): void {
   root.querySelector<HTMLElement>('[data-action="read-all"]')
     ?.addEventListener('click', () => { void readAll(); });
+  root.querySelector<HTMLElement>('[data-action="read-stale"]')
+    ?.addEventListener('click', () => { void readStale(); });
   // 每个站点后面的单独「读取」按钮
   for (const button of root.querySelectorAll<HTMLButtonElement>('[data-action="read-site"]')) {
     button.addEventListener('click', () => { void readOne(button.dataset.siteId ?? ''); });
@@ -2822,6 +3254,32 @@ function wire(): void {
     for (const button of root.querySelectorAll<HTMLButtonElement>('[data-action="set-glass"]')) {
       button.addEventListener('click', () => setGlassEnabled(!state.glassEnabled));
     }
+    for (const button of root.querySelectorAll<HTMLButtonElement>('[data-action="set-glass-preset"]')) {
+      button.addEventListener('click', () => {
+        const preset = GLASS_PRESETS.find((item) => item.id === button.dataset.preset);
+        if (preset) setGlassConfig(preset.config, true);
+      });
+    }
+    root.querySelector<HTMLButtonElement>('[data-action="reset-glass"]')
+      ?.addEventListener('click', () => setGlassConfig(DEFAULT_GLASS_CONFIG, true));
+    for (const slider of root.querySelectorAll<HTMLInputElement>('[data-glass-slider]')) {
+      const key = slider.dataset.glassSlider as keyof GlassConfig | undefined;
+      if (!key) continue;
+      slider.addEventListener('input', () => {
+        const value = Number(slider.value);
+        const next = normalizeGlassConfig({ ...state.glassConfig, [key]: value });
+        state.glassConfig = next;
+        applyGlassConfig(next);
+        const unit = key === 'blur' ? 'px' : '%';
+        const label = root.querySelector<HTMLElement>(`[data-glass-value="${key}"]`);
+        if (label) label.textContent = `${next[key]}${unit}`;
+        const previewText = root.querySelector<HTMLElement>('.glass-preview-card p');
+        if (previewText) previewText.textContent = `模糊 ${next.blur}px · 不透明度 ${next.opacity}% · 饱和度 ${next.saturate}%`;
+      });
+      slider.addEventListener('change', () => {
+        setGlassConfig(state.glassConfig, true);
+      });
+    }
     root.querySelector<HTMLElement>('[data-action="native-test"]')
       ?.addEventListener('click', () => { void runNativeTest(); });
     root.querySelector<HTMLInputElement>('[data-native-url]')
@@ -2836,6 +3294,13 @@ function wire(): void {
   for (const button of root.querySelectorAll<HTMLButtonElement>('[data-action="toggle-nav"]')) {
     button.addEventListener('click', () => { setNavHidden(!state.navHidden); });
   }
+  for (const el of root.querySelectorAll<HTMLElement>('[data-action="version-tap"]')) {
+    el.addEventListener('click', () => { handleVersionTap(); });
+  }
+  root.querySelector<HTMLButtonElement>('[data-action="dismiss-update"]')
+    ?.addEventListener('click', () => { dismissUpdate(); });
+  root.querySelector<HTMLButtonElement>('[data-action="check-update"]')
+    ?.addEventListener('click', () => { void checkForUpdates(true); });
   if (state.section === 'backup') wireBackup();
 }
 
@@ -2854,6 +3319,20 @@ document.addEventListener('click', (event: MouseEvent) => {
   if (!href) return;
   event.preventDefault();
   void chrome.tabs.create({ url: href });
+});
+
+/** macOS 风格快捷键：⌘K / Ctrl+K 直达聚合搜索框 */
+document.addEventListener('keydown', (event: KeyboardEvent) => {
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
+    event.preventDefault();
+    if (state.section !== 'search') {
+      state.section = 'search';
+      paint();
+    }
+    const input = root.querySelector<HTMLInputElement>('[data-search-keyword]');
+    input?.focus();
+    input?.select();
+  }
 });
 
 void boot();

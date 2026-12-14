@@ -1,5 +1,5 @@
 const PATHS: Record<string, string> = {
-  brand: '<path d="m12.296 3.464 3.02 3.956M20.2 6 3 11l-.9-2.4c-.3-1.1.3-2.2 1.3-2.5l13.5-4c1.1-.3 2.2.3 2.5 1.3zM3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zm3.18-5.724 3.1 3.899"/>',
+  brand: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="m10.8 9.8 3.8 2.2-3.8 2.2Z" fill="currentColor"/><circle cx="12" cy="5" r=".9" fill="currentColor"/><circle cx="17" cy="7" r=".9" fill="currentColor"/><circle cx="19" cy="12" r=".9" fill="currentColor"/><circle cx="17" cy="17" r=".9" fill="currentColor"/><circle cx="12" cy="19" r=".9" fill="currentColor"/><circle cx="7" cy="17" r=".9" fill="currentColor"/><circle cx="5" cy="12" r=".9" fill="currentColor"/><circle cx="7" cy="7" r=".9" fill="currentColor"/>',
   settings: '<path d="m9 3-1 3-3 1v4l3 1 1 3h4l1-3 3-1V7l-3-1-1-3Z"/><circle cx="11" cy="9" r="2"/>',
   sites: '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M7 3v18M17 3v18M4 8h3M4 16h3M17 8h3M17 16h3"/>',
   search: '<rect x="3" y="4" width="13" height="14" rx="2"/><path d="M6 7h2v2H6zM11 7h2v2h-2zM6 13h2v2H6zM11 13h2v2h-2z"/><circle cx="16.5" cy="15.5" r="4.25"/><path d="m19.6 18.6 2 2"/>',
@@ -39,4 +39,36 @@ const PATHS: Record<string, string> = {
 export function icon(name: keyof typeof PATHS | string): string {
   const path = PATHS[name] ?? PATHS.info;
   return `<svg class="icon icon-${name}" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${path}</svg>`;
+}
+
+/** Pocket Evo 品牌主视觉徽标（午夜放映厅 · 35mm 胶片盘 + 鎏金播放镜头） */
+let brandUid = 0;
+export function brandLogo(): string {
+  const p = `pe${++brandUid}`;
+  return `<svg class="brand-logo" aria-hidden="true" viewBox="0 0 128 128">
+    <defs>
+      <linearGradient id="${p}-bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#1e273c"/><stop offset="52%" stop-color="#111623"/><stop offset="100%" stop-color="#090c14"/></linearGradient>
+      <radialGradient id="${p}-glow" cx="24%" cy="22%" r="72%"><stop offset="0%" stop-color="#f27666" stop-opacity=".36"/><stop offset="60%" stop-color="#e45b4f" stop-opacity=".10"/><stop offset="100%" stop-color="#e45b4f" stop-opacity="0"/></radialGradient>
+      <linearGradient id="${p}-reel" x1="0.15" y1="0" x2="0.85" y2="1"><stop offset="0%" stop-color="#ffae9e"/><stop offset="38%" stop-color="#f2786a"/><stop offset="78%" stop-color="#da473d"/><stop offset="100%" stop-color="#a82b27"/></linearGradient>
+      <linearGradient id="${p}-lens" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#202a42"/><stop offset="60%" stop-color="#101522"/><stop offset="100%" stop-color="#090c15"/></linearGradient>
+      <linearGradient id="${p}-play" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#fffae0"/><stop offset="52%" stop-color="#face68"/><stop offset="100%" stop-color="#ec9838"/></linearGradient>
+      <clipPath id="${p}-card"><rect width="128" height="128" rx="28"/></clipPath>
+    </defs>
+    <g clip-path="url(#${p}-card)">
+      <rect width="128" height="128" fill="url(#${p}-bg)"/>
+      <rect width="128" height="128" fill="url(#${p}-glow)"/>
+      <path d="M-4 107 C18 113, 38 110, 58 103" fill="none" stroke="#de5247" stroke-width="13" stroke-linecap="round"/>
+      <rect x="8" y="103" width="6" height="5" rx="1.2" fill="#101522" opacity=".82"/>
+      <rect x="19" y="104" width="6" height="5" rx="1.2" fill="#101522" opacity=".82"/>
+      <rect x="30" y="103" width="6" height="5" rx="1.2" fill="#101522" opacity=".82"/>
+      <circle cx="64" cy="63" r="44" fill="url(#${p}-reel)" stroke="#ffe0d6" stroke-opacity=".55" stroke-width="1.4"/>
+      <g fill="#101522" stroke="#ffd2c6" stroke-opacity=".3" stroke-width=".8">
+        <circle cx="77.9" cy="29.5" r="5.1"/><circle cx="97.5" cy="49.1" r="5.1"/><circle cx="97.5" cy="76.9" r="5.1"/><circle cx="77.9" cy="96.5" r="5.1"/>
+        <circle cx="50.1" cy="96.5" r="5.1"/><circle cx="30.5" cy="76.9" r="5.1"/><circle cx="30.5" cy="49.1" r="5.1"/><circle cx="50.1" cy="29.5" r="5.1"/>
+      </g>
+      <circle cx="64" cy="63" r="25.5" fill="url(#${p}-lens)" stroke="#f6c453" stroke-opacity=".55" stroke-width="1.5"/>
+      <path d="M58.2 51.6 C58.2 49.4, 60.6 48.1, 62.5 49.2 L76.8 57.6 C78.7 58.7, 78.7 61.3, 76.8 62.4 L62.5 70.8 C60.6 71.9, 58.2 70.6, 58.2 68.4 Z" transform="translate(0 3)" fill="url(#${p}-play)"/>
+    </g>
+    <rect x=".75" y=".75" width="126.5" height="126.5" rx="27.25" fill="none" stroke="#ffffff" stroke-opacity=".16" stroke-width="1.5"/>
+  </svg>`;
 }

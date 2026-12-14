@@ -1,8 +1,9 @@
 /** 备份 / 恢复面板：站点（含凭据）+ 下载器配置 + 设置。 */
 
 import type { WindowState } from './state';
-import { escapeHtml } from './html';
-import { icon } from './icons';
+import { isNewerVersion } from '../domain/update-check';
+import { attr, escapeHtml } from './html';
+import { brandLogo, icon } from './icons';
 
 export function backupPanel(state: WindowState): string {
   const sites = state.sites.length;
@@ -29,16 +30,49 @@ export function backupPanel(state: WindowState): string {
   </div>`;
 }
 
-export function aboutPanel(): string {
+function formatCheckedTime(ts: number | null): string {
+  if (!ts) return '尚未检查';
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function aboutPanel(state?: WindowState): string {
   const manifest = chrome.runtime.getManifest();
+  const current = manifest.version;
+  const info = state?.updateInfo ?? null;
+  const hasNew = isNewerVersion(info?.version, current);
+  const statusText = state?.updateBusy
+    ? '正在检查 GitHub Releases…'
+    : state?.updateError
+      ? state.updateError
+      : hasNew && info
+        ? `发现新版本 v${info.version}${info.publishedAt ? `（${info.publishedAt.slice(0, 10)}）` : ''}`
+        : state?.updateCheckedAt
+          ? `当前已是最新版本（v${current}）`
+          : '自动每 24 小时检查一次新版本，也可手动立即检查';
   return `<div class="subpanel">
     <div class="about-card">
-      <span class="about-mark" aria-hidden="true">${icon('brand')}</span>
+      <span class="about-mark" aria-hidden="true">${brandLogo()}</span>
       <div>
         <strong>${escapeHtml(manifest.name)}</strong>
-        <span class="muted">v${escapeHtml(manifest.version)}</span>
+        <span class="muted" data-action="version-tap">v${escapeHtml(current)}</span>
       </div>
     </div>
+    <section class="about-update-card">
+      <div class="about-update-head">
+        <div>
+          <strong>版本更新</strong>
+          <p class="${hasNew ? 'about-update-new' : 'muted'}">${escapeHtml(statusText)}</p>
+        </div>
+        <div class="about-update-actions">
+          ${hasNew && info ? `<a class="primary update-link" data-ext-link href="${attr(info.htmlUrl)}" target="_blank" rel="noreferrer">前往下载 v${escapeHtml(info.version)}</a>` : ''}
+          <button type="button" class="ghost" data-action="check-update" ${state?.updateBusy ? 'disabled' : ''}>${icon('refresh')}${state?.updateBusy ? '检查中…' : '检查更新'}</button>
+        </div>
+      </div>
+      ${hasNew && info?.notes ? `<p class="about-update-notes">${escapeHtml(info.notes)}</p>` : ''}
+      <span class="about-update-meta">上次检查：${escapeHtml(formatCheckedTime(state?.updateCheckedAt ?? null))}</span>
+    </section>
     <dl class="about-facts">
       <div><dt>功能</dt><dd>站点管理、聚合搜索、统计、下载器推送与备份</dd></div>
       <div><dt>数据</dt><dd>站点目录来自 PT-depiler（MIT），仅用于本地匹配</dd></div>

@@ -62,11 +62,27 @@ export interface GazelleGroupTorrent extends GazellePartTorrent {
   scene: boolean;
   vanityHouse: boolean;
   time: string;
+  // GPW 等电影型 GazelleJSONAPI 扩展字段
+  fileName?: string;
+  filePath?: string;
+  releaseName?: string;
+  resolution?: string;
+  codec?: string;
+  source?: string;
+  container?: string;
+  processing?: string;
+  releaseGroup?: string;
+  chineseDubbed?: boolean;
+  specialSub?: boolean;
+  subtitles?: string;
 }
 
 export interface GazelleBaseBrowse {
   groupId: number;
   groupName: string;
+  groupSubName?: string;
+  imdbId?: string;
+  doubanId?: string | number;
   tags: string[];
   groupTime: string;
 }
@@ -364,8 +380,42 @@ function promotionText(free: boolean, neutral: boolean, personalFree: boolean): 
 }
 
 /** 版本属性拼成副标题：PTD 同款顺序 format / encoding / media + log / cue / remaster / scene */
+function normalizeMovieSource(raw: string): string {
+  const text = raw.trim();
+  if (/^web[.-]?rip$/i.test(text)) return 'WEB-RIP';
+  if (/^(?:web|web[.-]?dl)$/i.test(text)) return 'WEB-DL';
+  if (/^blu-?ray$/i.test(text)) return 'BLURAY';
+  return text;
+}
+
 function editionText(torrent: Partial<GazelleGroupTorrent>): string {
   const parts: string[] = [];
+  // 电影型 Gazelle（如 GPW）：优先用 resolution / codec / source / container / processing
+  const isMovieTorrent = !!(torrent.resolution || torrent.codec || torrent.source || torrent.container || torrent.processing);
+  if (isMovieTorrent) {
+    if (torrent.resolution) parts.push(str(torrent.resolution));
+    if (torrent.codec) parts.push(str(torrent.codec));
+    if (torrent.source) parts.push(normalizeMovieSource(str(torrent.source)));
+    if (torrent.container) parts.push(str(torrent.container));
+    if (torrent.processing && torrent.processing !== '---' && torrent.processing !== 'Encode') {
+      parts.push(str(torrent.processing));
+    }
+    if (torrent.remasterTitle) {
+      const rem = decode(str(torrent.remasterTitle))
+        .replace(/dolby_atmos/gi, 'Dolby Atmos')
+        .replace(/dolby_vision/gi, 'Dolby Vision')
+        .replace(/hdr10plus/gi, 'HDR10+')
+        .replace(/hdr10/gi, 'HDR10')
+        .replace(/\s*\/\s*/g, ' / ');
+      if (rem) parts.push(rem);
+    }
+    if (torrent.chineseDubbed) parts.push('国语');
+    if (torrent.specialSub || (torrent.subtitles && /chinese|chi|chs|cht|中/i.test(torrent.subtitles))) {
+      parts.push('中字');
+    }
+    if (torrent.releaseGroup) parts.push(str(torrent.releaseGroup));
+    return parts.join(' / ');
+  }
   if (torrent.format) parts.push(torrent.format);
   if (torrent.encoding) parts.push(torrent.encoding);
   if (torrent.media) parts.push(torrent.media);
@@ -393,6 +443,7 @@ function buildTitle(artist: string, groupName: string, year: unknown, releaseTyp
 /** 搜索结果条目（与 site-query 的 SearchHit 对齐，避免循环依赖在此重复声明字段） */
 export interface GazelleHit {
   title: string;
+  groupTitle?: string;
   link: string;
   torrentId: number;
   groupId: number;
@@ -402,9 +453,13 @@ export interface GazelleHit {
   subtitleText?: string;
   posterUrl?: string;
   imdbId?: string;
+  doubanId?: string;
   promotion?: string;
   completed?: string;
   publishedAt?: string;
+  group?: string;
+  resolution?: string;
+  source?: string;
 }
 
 /** 解析 `ajax.php?action=browse` 响应 */
@@ -420,19 +475,29 @@ export function parseGazelleBrowse(site: StoredSite, payload: unknown): GazelleH
     if (!group || typeof group !== 'object') continue;
     const base = group as GazelleBaseBrowse;
     const groupName = decode(str(base.groupName)).trim();
+    const groupSubName = decode(str(base.groupSubName)).trim();
     if (!groupName) continue;
-    const imdbId = imdbFromTags(base.tags);
+    const imdbRaw = str(base.imdbId).trim();
+    const imdbId = (/^tt\d{6,9}$/i.test(imdbRaw) ? imdbRaw.toLowerCase() : undefined) ?? imdbFromTags(base.tags);
+    const doubanId = base.doubanId && /^\d+$/.test(String(base.doubanId)) ? String(base.doubanId) : undefined;
     const cover = 'cover' in group ? str((group as GazelleGroupBrowse).cover) : '';
     const posterUrl = cover ? resolveUrl(origin, cover) : undefined;
 
     if (Array.isArray((group as GazelleGroupBrowse).torrents)) {
       const grouped = group as GazelleGroupBrowse;
+      const yearNum = num(grouped.groupYear);
+      const groupTitle = [groupName, yearNum ? `(${yearNum})` : '', groupSubName && groupSubName !== groupName ? groupSubName : ''].filter(Boolean).join(' ');
       for (const torrent of grouped.torrents) {
         if (!torrent || num(torrent.torrentId) == null) continue;
         const promotion = promotionText(!!torrent.isFreeleech, !!torrent.isNeutralLeech, !!torrent.isPersonalFreeleech);
         const edition = editionText(torrent);
+        const fileName = decode(str(torrent.fileName || torrent.releaseName || torrent.filePath)).trim();
+        const defaultTitle = buildTitle(str(grouped.artist), groupName, grouped.groupYear, grouped.releaseType);
+        const title = fileName || (groupSubName && !defaultTitle.toLowerCase().includes(groupSubName.toLowerCase()) ? `${defaultTitle} ${groupSubName}` : defaultTitle);
+        const rawSource = torrent.source ? normalizeMovieSource(str(torrent.source)) : undefined;
         hits.push({
-          title: buildTitle(str(grouped.artist), groupName, grouped.groupYear, grouped.releaseType),
+          title,
+          groupTitle,
           link: gazelleDetailUrl(site, grouped.groupId, torrent.torrentId),
           torrentId: torrent.torrentId,
           groupId: grouped.groupId,
@@ -444,7 +509,11 @@ export function parseGazelleBrowse(site: StoredSite, payload: unknown): GazelleH
           subtitleText: [edition, promotion].filter(Boolean).join(' / ') || undefined,
           posterUrl,
           imdbId,
+          doubanId,
           promotion,
+          group: torrent.releaseGroup ? str(torrent.releaseGroup).trim() || undefined : undefined,
+          resolution: torrent.resolution ? str(torrent.resolution).toUpperCase() : undefined,
+          source: rawSource,
         });
       }
       continue;

@@ -3,9 +3,10 @@
 import type { StoredSite } from '../domain/site-store';
 import { aggregateStats } from '../domain/site-store';
 import { tidyStatValue } from '../domain/size';
+import { isNewerVersion } from '../domain/update-check';
 import type { SectionId, SitesTabId, WindowState } from './state';
 import { attr, escapeHtml } from './html';
-import { icon } from './icons';
+import { brandLogo, icon } from './icons';
 import { importPanel } from './panel-import';
 import { searchPanel } from './panel-search';
 import { draftPanel } from './panel-draft';
@@ -55,17 +56,21 @@ function sectionTitle(state: WindowState): { title: string; subtitle: string } {
 
 function menu(state: WindowState): string {
   const stats = aggregateStats(state.sites);
+  const currentVersion = extensionVersion();
+  const hasUpdate = isNewerVersion(state.updateInfo?.version, currentVersion);
   const items = SECTIONS.map((section) => {
     const active = state.section === section.id;
     const badge = section.id === 'sites' ? String(state.sites.length)
       : section.id === 'settings' ? String(state.downloader.servers.length)
-        : '';
+        : section.id === 'about' && hasUpdate ? '新'
+          : '';
+    const badgeCls = section.id === 'about' && hasUpdate ? ' class="update-badge"' : '';
     return `<button type="button" class="menu-item${active ? ' on' : ''}" data-section="${section.id}" aria-current="${active}">
-      ${icon(section.icon)}<span>${escapeHtml(section.label)}</span>${badge ? `<em>${escapeHtml(badge)}</em>` : ''}
+      ${icon(section.icon)}<span>${escapeHtml(section.label)}</span>${badge ? `<em${badgeCls}>${escapeHtml(badge)}</em>` : ''}
     </button>`;
   }).join('');
   return `<aside class="win-side">
-    <div class="win-brand"><span class="win-mark" aria-hidden="true"><svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.296 3.464 3.02 3.956M20.2 6 3 11l-.9-2.4c-.3-1.1.3-2.2 1.3-2.5l13.5-4c1.1-.3 2.2.3 2.5 1.3zM3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zm3.18-5.724 3.1 3.899"/></svg></span><div class="win-brand-text"><strong>Pocket Evo</strong><span class="win-brand-sub">站点管理${extensionVersion() ? `<span class="win-version">v${escapeHtml(extensionVersion())}</span>` : ''}</span></div>
+    <div class="win-brand"><span class="win-mark" aria-hidden="true">${brandLogo()}</span><div class="win-brand-text"><strong>Pocket Evo</strong><span class="win-brand-sub">站点管理${extensionVersion() ? `<span class="win-version" data-action="version-tap">v${escapeHtml(extensionVersion())}</span>` : ''}</span></div>
       <button type="button" class="icon-button win-nav-toggle" data-action="toggle-nav" title="隐藏左侧菜单栏" aria-label="隐藏左侧菜单栏">${icon('navHide')}</button>
     </div>
     <nav class="win-menu">${items}</nav>
@@ -83,13 +88,16 @@ function topActions(state: WindowState): string {
 
 function subTabs(state: WindowState): string {
   if (state.section === 'settings') {
-    return `<nav class="subtabs">${[
+    const tabs = [
       { id: 'downloader', label: '下载器设置', icon: 'plug' },
       { id: 'tmdb', label: 'API 设置', icon: 'film' },
       { id: 'search', label: '搜索设置', icon: 'search' },
       { id: 'appearance', label: '外观设置', icon: 'sun' },
-      { id: 'native', label: 'Native 自检', icon: 'plug' },
-    ].map((tab) => `<button type="button" class="subtab${state.settingsTab === tab.id ? ' on' : ''}" data-settings-tab="${tab.id}" aria-current="${state.settingsTab === tab.id}">${icon(tab.icon)}<span>${tab.label}</span></button>`).join('')}</nav>`;
+      ...(state.nativeDebugUnlocked || state.settingsTab === 'native'
+        ? [{ id: 'native', label: 'Native 自检', icon: 'plug' }]
+        : []),
+    ];
+    return `<nav class="subtabs">${tabs.map((tab) => `<button type="button" class="subtab${state.settingsTab === tab.id ? ' on' : ''}" data-settings-tab="${tab.id}" aria-current="${state.settingsTab === tab.id}">${icon(tab.icon)}<span>${tab.label}</span></button>`).join('')}</nav>`;
   }
   if (state.section !== 'sites') return '';
   const tabs = SITES_TABS.map((tab) => {
@@ -114,11 +122,28 @@ function sectionBody(state: WindowState): string {
     return state.settingsTab === 'tmdb' ? tmdbSettingsPanel(state) : downloaderPanel(state);
   }
   if (state.section === 'backup') return backupPanel(state);
-  return aboutPanel();
+  return aboutPanel(state);
 }
 
 export function windowHtml(state: WindowState): string {
   const { title, subtitle } = sectionTitle(state);
+  const currentVersion = extensionVersion();
+  const update = state.updateInfo && isNewerVersion(state.updateInfo.version, currentVersion)
+    && state.updateDismissedVersion !== state.updateInfo.version
+    ? state.updateInfo
+    : null;
+  const updateBanner = update
+    ? `<div class="update-banner" role="status">
+        <div class="update-banner-copy">
+          <strong>发现新版本 v${escapeHtml(update.version)}</strong>
+          ${update.notes ? `<span>${escapeHtml(update.notes)}</span>` : '<span>可前往 GitHub Releases 下载最新版本</span>'}
+        </div>
+        <div class="update-banner-actions">
+          <a class="primary update-link" data-ext-link href="${attr(update.htmlUrl)}" target="_blank" rel="noreferrer">前往下载</a>
+          <button type="button" class="ghost" data-action="dismiss-update">忽略此版本</button>
+        </div>
+      </div>`
+    : '';
   const message = state.message
     ? `<div class="banner" role="status">${escapeHtml(state.message)}<button type="button" class="icon-button" data-action="dismiss-message" aria-label="关闭提示">${icon('close')}</button></div>`
     : '';
@@ -134,6 +159,7 @@ export function windowHtml(state: WindowState): string {
         <div class="win-top-title"><h1>${escapeHtml(title)}</h1>${subtitle ? `<span>${escapeHtml(subtitle)}</span>` : ''}</div>
         ${topActions(state)}
       </header>
+      ${updateBanner}
       ${message}
       ${subTabs(state)}
       <div class="win-content" data-content data-view="${state.section}/${state.section === 'sites' ? state.sitesTab : state.section === 'settings' ? state.settingsTab : ''}">${state.ready ? sectionBody(state) : '<p class="empty-hint">载入中…</p>'}</div>

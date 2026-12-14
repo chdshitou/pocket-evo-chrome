@@ -1,4 +1,5 @@
 import { SEARCH_PERF_FIELDS, searchPerfDiff } from '../domain/search-perf';
+import { GLASS_PRESETS, detectGlassPreset } from '../domain/glass-config';
 import type { ThemeId, WindowState } from './state';
 import { attr, escapeHtml } from './html';
 import { icon } from './icons';
@@ -30,7 +31,7 @@ export function tmdbSettingsPanel(state: WindowState): string {
   </div>`;
 }
 
-/** 外观设置：主题与玻璃质感偏好。 */
+/** 外观设置：主题与玻璃质感偏好（参考 MoviePilot 透明毛玻璃 + macOS Vibrancy）。 */
 export function appearancePanel(state: WindowState): string {
   const option = (id: ThemeId, label: string, glyph: string): string => {
     const on = state.theme === id;
@@ -38,6 +39,23 @@ export function appearancePanel(state: WindowState): string {
       ${icon(glyph)}<span>${label}</span>
     </button>`;
   };
+  const presetId = detectGlassPreset(state.glassConfig);
+  const presets = GLASS_PRESETS.map((preset) => {
+    const on = presetId === preset.id;
+    return `<button type="button" class="glass-preset${on ? ' on' : ''}" data-action="set-glass-preset" data-preset="${preset.id}" aria-pressed="${on}">
+      <strong>${escapeHtml(preset.label)}</strong>
+      <span>${escapeHtml(preset.desc)}</span>
+    </button>`;
+  }).join('');
+  const slider = (key: 'blur' | 'opacity' | 'saturate', label: string, value: number, min: number, max: number, step: number, unit: string, hint: string): string => `
+    <label class="glass-slider-row">
+      <div class="glass-slider-head">
+        <span>${escapeHtml(label)}</span>
+        <strong data-glass-value="${key}">${value}${unit}</strong>
+      </div>
+      <input type="range" data-glass-slider="${key}" min="${min}" max="${max}" step="${step}" value="${value}" aria-label="${attr(label)}">
+      <small>${escapeHtml(hint)}</small>
+    </label>`;
   return `<div class="subpanel">
     <section class="appearance-card">
       <div class="appearance-heading"><strong>外观模式</strong><span>跟随系统时，会随 macOS 外观自动切换</span></div>
@@ -47,11 +65,31 @@ export function appearancePanel(state: WindowState): string {
       ${option('dark', '深色', 'moon')}
       </div>
     </section>
-    <section class="appearance-card glass-preference">
-      <div class="appearance-heading"><strong>玻璃特效</strong><span>为面板和卡片增加半透明与背景模糊</span></div>
-      <button type="button" class="glass-toggle${state.glassEnabled ? ' on' : ''}" data-action="set-glass" role="switch" aria-checked="${state.glassEnabled}" aria-label="玻璃特效">
-        <span class="glass-toggle-track"><i></i></span><span>${state.glassEnabled ? '已开启' : '已关闭'}</span>
-      </button>
+    <section class="appearance-card glass-preference-card">
+      <div class="glass-preference-head">
+        <div class="appearance-heading"><strong>玻璃特效</strong><span>为面板和卡片增加半透明毛玻璃效果，支持实时调节通透度与模糊度</span></div>
+        <button type="button" class="glass-toggle${state.glassEnabled ? ' on' : ''}" data-action="set-glass" role="switch" aria-checked="${state.glassEnabled}" aria-label="玻璃特效">
+          <span class="glass-toggle-track"><i></i></span><span>${state.glassEnabled ? '已开启' : '已关闭'}</span>
+        </button>
+      </div>
+      ${state.glassEnabled ? `<div class="glass-controls">
+        <div class="glass-preset-grid" role="group" aria-label="玻璃质感预设">${presets}</div>
+        <div class="glass-sliders">
+          ${slider('blur', '背景模糊度', state.glassConfig.blur, 0, 40, 2, 'px', '数值越大，底层剧照与背景光影越柔和')}
+          ${slider('opacity', '面板不透明度', state.glassConfig.opacity, 35, 95, 5, '%', '数值越低越通透，高值文字对比度更强')}
+          ${slider('saturate', '色彩饱和度', state.glassConfig.saturate, 100, 220, 10, '%', '增强透过玻璃的背景色彩层次')}
+        </div>
+        <div class="glass-preview-stage" aria-hidden="true">
+          <div class="glass-preview-card">
+            <span class="glass-preview-kicker">${icon('film')}实时质感预览</span>
+            <strong>Pocket Evo · 影院毛玻璃</strong>
+            <p>模糊 ${state.glassConfig.blur}px · 不透明度 ${state.glassConfig.opacity}% · 饱和度 ${state.glassConfig.saturate}%</p>
+          </div>
+        </div>
+        <div class="glass-actions">
+          <button type="button" class="ghost" data-action="reset-glass" ${presetId === 'standard' ? 'disabled' : ''}>恢复默认玻璃效果</button>
+        </div>
+      </div>` : ''}
     </section>
   </div>`;
 }

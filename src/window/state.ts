@@ -13,6 +13,9 @@ import { EMPTY_FILTERS, type SearchFilters } from '../domain/search-filter';
 import { DEFAULT_LEDGER_SORT, type LedgerSort } from '../domain/search-groups';
 import type { StoredSite } from '../domain/site-store';
 import { DEFAULT_SEARCH_PERF, type SearchPerf } from '../domain/search-perf';
+import { DEFAULT_GLASS_CONFIG, type GlassConfig } from '../domain/glass-config';
+import type { SearchSitePreset } from '../domain/search-presets';
+import type { UpdateReleaseInfo } from '../domain/update-check';
 import type { DownloaderView } from '../downloader/render';
 import type { SiteTab } from '../browser/tab-context';
 import type { NativeSelfTest } from '../browser/native-gateway';
@@ -46,10 +49,20 @@ export interface WindowState {
   nativeProbeCookie: string;
   nativeTest: NativeSelfTest | null;
   nativeTestBusy: boolean;
+  /** 是否通过连点版本号解锁了 Native 自检开发者面板 */
+  nativeDebugUnlocked: boolean;
   /** 外观主题：浅色 / 深色 */
   theme: ThemeId;
   /** 玻璃质感效果是否启用 */
   glassEnabled: boolean;
+  /** 玻璃特效参数（模糊度 / 不透明度 / 饱和度） */
+  glassConfig: GlassConfig;
+  /** 版本更新检查状态（GitHub Releases） */
+  updateInfo: UpdateReleaseInfo | null;
+  updateCheckedAt: number | null;
+  updateBusy: boolean;
+  updateError: string | null;
+  updateDismissedVersion: string | null;
   /** 左侧菜单栏是否隐藏（可随时切回，偏好持久化） */
   navHidden: boolean;
   message: string | null;
@@ -68,8 +81,8 @@ export interface WindowState {
   searchKeyword: string;
   searchBusy: boolean;
   searchCompleted: boolean;
-  /** 当前搜索已完成站点数与最近完成的站点；用于实时进度和渐进结果预览 */
-  searchProgress: { done: number; total: number; lastSiteId: string | null } | null;
+  /** 当前搜索已完成站点数与最近完成的站点；用于后台检索时的原地进度更新 */
+  searchProgress: { done: number; total: number; lastSiteId: string | null; hitCount?: number } | null;
   searchHits: SearchHit[];
   searchErrors: Array<{ siteId: string; message: string }>;
   /** 最近一次聚合搜索各站执行概况（命中数 / 失败原因），供查询概况条展示 */
@@ -77,6 +90,12 @@ export interface WindowState {
   filters: SearchFilters;
   /** 参与聚合搜索的站点 id；null = 全部启用站点 */
   searchSiteIds: string[] | null;
+  /** 用户保存的搜索站点自定义分组 */
+  searchSitePresets: SearchSitePreset[];
+  /** 最近一次点击应用的分组 id（用于在勾选变动后提供「更新分组」快捷操作） */
+  lastAppliedPresetId: string | null;
+  /** 搜索分组内联新建/重命名状态 */
+  searchPresetEditing: { mode: 'create' | 'rename'; presetId?: string; name: string } | null;
   /** 搜索站点选择器是否展开 */
   searchSitesOpen: boolean;
   /** 搜索站点选择器的过滤词（瞬态，不持久化，重进面板即重置） */
@@ -272,8 +291,15 @@ export function createWindowState(): WindowState {
     nativeProbeCookie: '',
     nativeTest: null,
     nativeTestBusy: false,
+    nativeDebugUnlocked: false,
     theme: 'system',
     glassEnabled: true,
+    glassConfig: { ...DEFAULT_GLASS_CONFIG },
+    updateInfo: null,
+    updateCheckedAt: null,
+    updateBusy: false,
+    updateError: null,
+    updateDismissedVersion: null,
     navHidden: false,
     message: null,
     sites: [],
@@ -291,6 +317,9 @@ export function createWindowState(): WindowState {
     searchOutcomes: [],
     filters: { ...EMPTY_FILTERS },
     searchSiteIds: null,
+    searchSitePresets: [],
+    lastAppliedPresetId: null,
+    searchPresetEditing: null,
     searchSitesOpen: false,
     searchSiteQuery: '',
     searchSiteTag: '',

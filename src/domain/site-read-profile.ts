@@ -77,7 +77,7 @@ const GAZELLE_SEARCH_PROFILES: Array<{ hosts: string[]; search: GazelleSearchPro
   },
   {
     hosts: ['hdf.world'],
-    search: { params: { action: 'basic', searchsubmit: '1' } },
+    search: { params: { action: 'basic', group_results: '1', searchsubmit: '1' } },
   },
   {
     hosts: ['passthepopcorn.me'],

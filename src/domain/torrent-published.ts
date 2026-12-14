@@ -16,9 +16,11 @@ export function torrentPublishedAt(row: Element | null, dayFirst = false): strin
   // NexusPHP 常把绝对时间放在 span 的 title，单元格里只显示“几小时前”。
   for (const cell of Array.from(row.children).filter((el) => /^(TD|TH)$/.test(el.tagName) || /torrentrow|torrent-row/i.test(row.className))) {
     if (cell.matches('.promotion, .remaining, .expiry, [data-expiry]') || cell.querySelector('a[href*="details.php"], a[href*="torrentid="], a[href*="/torrents/"]')) continue;
-    for (const node of [cell, ...cell.querySelectorAll('[title], [data-original-title]')]) {
+    for (const node of [cell, ...cell.querySelectorAll('[title], [data-original-title], [data-tooltip]')]) {
       if (node.closest('.promotion, .remaining, .expiry, [data-expiry]')) continue;
-      const date = parse(node.getAttribute('title')) ?? parse(node.getAttribute('data-original-title'));
+      const date = parse(node.getAttribute('title'))
+        ?? parse(node.getAttribute('data-original-title'))
+        ?? parse(node.getAttribute('data-tooltip'));
       if (date) return date;
     }
     const date = parse(cell.textContent);

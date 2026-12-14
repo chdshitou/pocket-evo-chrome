@@ -77,16 +77,62 @@ function idGroupKey(hit: SearchHit): string | undefined {
   return undefined;
 }
 
-/** 中英文混排片名里，中文片名常作为前缀/后缀跟在英文名旁边（AsianCinema 等站实测）。
- *  剥掉不影响主体的那一侧，让「大红灯笼高高挂 Raise the Red Lantern」与
- *  「Raise the Red Lantern」归到同一个键；纯中文片名没有可剥的另一半，原样保留 */
+/** 中英文混排片名里，中文片名常作为前缀/后缀跟在英文名旁边（AsianCinema / Keepfrds 等站实测）。
+ *  剥掉不影响主体的那一侧，让「大红灯笼高高挂 Raise the Red Lantern」「泥面人.Clayface」与
+ *  「Raise the Red Lantern」「Clayface」归到同一个键；纯中文片名没有可剥的另一半，原样保留 */
 function stripBilingualWrap(name: string): string {
   const cjk = '[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]';
   const stripped = name
-    .replace(new RegExp(`^${cjk}+[\\s·:：-]+`), '')
-    .replace(new RegExp(`[\\s·:：-]+${cjk}+$`), '')
+    .replace(new RegExp(`^${cjk}+[\\s.·:：/\\-]+`), '')
+    .replace(new RegExp(`[\\s.·:：/\\-]+${cjk}+$`), '')
     .trim();
   return stripped || name;
+}
+
+const SPEC_ONLY_SEGMENT_RE = /^(?:2160p|1080p|1080i|720p|480p|4k|uhd|web-?dl|web-?rip|web|blu-?ray|remux|hdtv|h\.?26[45]|x26[45]|hevc|avc|hdr10\+?|hdr|dv|atmos|mkv|mp4|\[\d{4}\])$/i;
+
+/** 从单段标题提取中/英文别名键（不含季号）：同时保留原文与剥离双语包装后的两侧 */
+function extractTitleAliases(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const out = new Set<string>();
+  const add = (candidate: string): void => {
+    const norm = normalizeName(candidate);
+    if (norm.length >= 2 && !SPEC_ONLY_SEGMENT_RE.test(norm)) out.add(norm);
+  };
+  const { name } = parseTitleYear(raw);
+  if (name) {
+    add(name);
+    add(stripBilingualWrap(name));
+    // 处理 "泥面人 (2026) Clayface" / "泥面人 / Clayface" 双语串：分别提取中文段与英文段
+    const cjkPrefix = name.match(/^([\u3400-\u9fff][\u3400-\u9fff0-9：:·\s]{1,24}?)(?:[\s./|()（）-]+[A-Za-z])/)?.[1];
+    if (cjkPrefix) add(cjkPrefix);
+    const latinTail = name.match(/[\u3400-\u9fff][\s./|()（）-]+([A-Za-z][A-Za-z0-9\s:'&.-]{1,60})$/)?.[1];
+    if (latinTail) add(latinTail);
+  }
+  return [...out];
+}
+
+/** 为单条搜索结果生成所有可用于跨站合并的「片名 + 季号」候选键，
+ *  覆盖 Keepfrds 等中文主标题 / 副标题双语站点与纯英文站点合并的场景。 */
+function candidateNameKeys(hit: SearchHit): string[] {
+  const season = seasonOf(hit);
+  const keys = new Set<string>([nameGroupKey(hit)]);
+  const addFrom = (raw: string | undefined): void => {
+    for (const alias of extractTitleAliases(raw)) {
+      keys.add([alias, season].join('|'));
+    }
+  };
+  addFrom(hit.title);
+  addFrom(hit.groupTitle);
+  addFrom(hit.titleZh);
+  addFrom(hit.titleOriginal);
+  addFrom(hit.titleEnglish);
+  // Keepfrds 等站点常把中文片名放主标题、英文片名放副标题（或反之）；取副标题首段（斜杠/竖线前）作为补充别名
+  if (hit.subtitleText) {
+    const head = hit.subtitleText.split(/\s*[|｜/]\s*/)[0]?.trim();
+    if (head && !/^\[/.test(head)) addFrom(head);
+  }
+  return [...keys];
 }
 
 /** 名称级分组键：归一化片名 + 季号，砍掉画质、编码、来源、制作组与集号。
@@ -198,14 +244,15 @@ export function groupSearchHits(hits: SearchHit[]): SearchResultGroup[] {
     }
   }
 
-  // 第二轮：同一片名 + 季号的记录按「年份兼容 + 编号不冲突」归并。
+  // 第二轮：同一片名（含双语别名 / 组标题 / 已水合译名）+ 季号的记录按「年份兼容 + 编号不冲突」归并。
   // 先按根聚合出成员，再在成员之间做合并决策，避免两两比对
   const byName = new Map<string, number[]>();
   for (let index = 0; index < hits.length; index += 1) {
-    const key = nameGroupKey(hits[index]!);
-    const list = byName.get(key);
-    if (list) list.push(index);
-    else byName.set(key, [index]);
+    for (const key of candidateNameKeys(hits[index]!)) {
+      const list = byName.get(key);
+      if (list) list.push(index);
+      else byName.set(key, [index]);
+    }
   }
   const membersOf = new Map<number, number[]>();
   for (let index = 0; index < hits.length; index += 1) {

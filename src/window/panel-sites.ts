@@ -1,6 +1,6 @@
 /** 站点管理子面板：站点列表 + 一键读取。 */
 
-import { siteIconUrl, siteOrigin, siteTagLabels, type StoredSite } from '../domain/site-store';
+import { isSiteStaleForRead, siteIconUrl, siteOrigin, siteTagLabels, type StoredSite } from '../domain/site-store';
 import { tidyStatValue } from '../domain/size';
 import { siteTagDisplayName } from '../domain/site-tags';
 import type { SiteSortKey, WindowState } from './state';
@@ -117,9 +117,26 @@ function tagFilterBar(state: WindowState, prefix: 'tag' | 'read' = 'tag'): strin
   return `<div class="tag-filter-bar"><span class="fchip-label">标签</span><div class="fchip-list">${chips}</div>${clear}</div>`;
 }
 
+function approxSizeBytes(raw: string | undefined): number {
+  if (!raw) return 0;
+  const m = raw.replace(/,/g, '').match(/([\d.]+)\s*([KMGTPE]?i?B)/i);
+  if (!m) return 0;
+  const num = parseFloat(m[1] ?? '0');
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  const unit = (m[2] ?? 'B').toUpperCase();
+  const power = unit.startsWith('P') ? 5 : unit.startsWith('T') ? 4 : unit.startsWith('G') ? 3 : unit.startsWith('M') ? 2 : unit.startsWith('K') ? 1 : 0;
+  return num * (1024 ** power);
+}
+
 function statsBlock(site: StoredSite): string {
   const stats = site.stats;
-  if (!stats) return '<div class="site-stat-grid empty"><span class="site-stat-empty">未读取</span></div>';
+  if (!stats) {
+    return `<div class="site-stat-grid empty"><span class="site-stat-empty">未读取</span></div>
+      <div class="site-stat-mobile empty"><div class="stat-mob-row"><span class="site-stat-empty">暂未读取站点数据</span></div><div class="stat-mob-bar idle"><span></span></div></div>`;
+  }
+  const downVal = tidyStatValue(stats.downloaded)?.trim() || '0 B';
+  const upVal = tidyStatValue(stats.uploaded)?.trim() || '0 B';
+  const ratioVal = tidyStatValue(stats.ratio)?.trim() || '—';
   const seeding = stats.seedingCount != null ? `${stats.seedingCount} 个` : undefined;
   const items: Array<[string, string | undefined]> = [
     ['下载', tidyStatValue(stats.downloaded)],
@@ -128,7 +145,28 @@ function statsBlock(site: StoredSite): string {
     ['做种', seeding],
   ];
   const icons = ['download', 'upload', 'star', 'sites'];
-  return `<div class="site-stat-grid">${items.map(([label, value], index) => `<span title="${escapeHtml(label)}"><i>${icon(icons[index] ?? 'sites')}</i><em>${escapeHtml(value?.trim() || '—')}</em></span>`).join('')}</div>`;
+  const upBytes = approxSizeBytes(stats.uploaded);
+  const downBytes = approxSizeBytes(stats.downloaded);
+  const totalBytes = upBytes + downBytes;
+  const upPct = totalBytes > 0 ? Math.min(94, Math.max(8, Math.round((upBytes / totalBytes) * 100))) : 50;
+  const downPct = 100 - upPct;
+  const mobileBlock = `<div class="site-stat-mobile">
+    <div class="stat-mob-row">
+      <div class="stat-mob-left">
+        <span class="stat-mob-up"><i>↑</i><strong>${escapeHtml(upVal)}</strong></span>
+        <span class="stat-mob-down"><i>↓</i><strong>${escapeHtml(downVal)}</strong></span>
+      </div>
+      <div class="stat-mob-right">
+        <span class="stat-mob-ratio">分享率 <b>${escapeHtml(ratioVal)}</b></span>
+        ${stats.seedingCount != null ? `<span class="stat-mob-seed">做种 <b>${stats.seedingCount}</b></span>` : ''}
+      </div>
+    </div>
+    <div class="stat-mob-bar" aria-hidden="true">
+      <span class="bar-up" style="width:${upPct}%"></span>
+      <span class="bar-down" style="width:${downPct}%"></span>
+    </div>
+  </div>`;
+  return `<div class="site-stat-grid">${items.map(([label, value], index) => `<span title="${escapeHtml(label)}"><i>${icon(icons[index] ?? 'sites')}</i><em>${escapeHtml(value?.trim() || '—')}</em></span>`).join('')}</div>${mobileBlock}`;
 }
 
 function normHost(host: string): string {
@@ -217,7 +255,7 @@ function siteRow(state: WindowState, site: StoredSite): string {
     <div class="site-cell site-col-main">
       <div class="site-card-title">
         ${siteLogo(site)}
-        <div class="site-card-names"><a class="site-name-link" data-ext-link href="${attr(site.address)}" target="_blank" rel="noreferrer" title="在新标签页打开 ${attr(site.name)}">${escapeHtml(site.name)}</a>
+        <div class="site-card-names"><div class="site-name-line"><a class="site-name-link" data-ext-link href="${attr(site.address)}" target="_blank" rel="noreferrer" title="在新标签页打开 ${attr(site.name)}">${escapeHtml(site.name)}</a><span class="badge status site-inline-status ${status.kind}" title="${attr(status.hint)}">${escapeHtml(status.label)}</span></div>
       <div class="site-addr-row">
         <button type="button" class="site-addr" data-action="open-site" data-url="${attr(site.address)}" title="在新标签页打开站点">${escapeHtml(hostOf(site.address))}</button>
         ${domainSelect}
@@ -261,6 +299,7 @@ export function sitesListPanel(state: WindowState): string {
     ? '站点库为空：用「一键导入」探测站点，或在「扫码添加」里手动添加。'
     : tag ? `没有带「${escapeHtml(tag)}」标签的站点。` : '没有匹配的站点。';
   const enabledCount = state.sites.filter((site) => site.enabled).length;
+  const staleCount = state.sites.filter((site) => isSiteStaleForRead(site)).length;
   const categoryChips = SITE_CATEGORY_FILTERS.map(({ value, label }) => {
     const on = (state.siteTagFilter ?? '') === value;
     return `<button type="button" class="site-category-chip${on ? ' on' : ''}" data-site-category="${value}" aria-pressed="${on}">${label}</button>`;
@@ -291,7 +330,8 @@ export function sitesListPanel(state: WindowState): string {
       <span class="site-list-count">显示 ${sites.length} / ${state.sites.length} 个站点</span>
       <div class="toolbar-actions">
         <button type="button" class="ghost" data-action="goto-import">${icon('download')}一键导入</button>
-        <button type="button" class="ghost" data-action="read-enabled-all" title="同步所有已启用站点的状态和数据" ${state.read.busy || enabledCount === 0 ? 'disabled' : ''}>${icon('refresh')}${state.read.busy ? `读取中 ${state.read.done}/${state.read.total}` : '一键读取'}</button>
+        <button type="button" class="ghost" data-action="read-stale" title="仅读取未成功或超过 12 小时未更新的启用站点" ${state.read.busy || staleCount === 0 ? 'disabled' : ''}>${icon('refresh')}<span class="desk-only-inline">仅</span>补读${staleCount > 0 ? `<span class="desk-only-inline"> (${staleCount})</span>` : ''}</button>
+        <button type="button" class="ghost" data-action="read-enabled-all" title="同步所有已启用站点的状态和数据" ${state.read.busy || enabledCount === 0 ? 'disabled' : ''}>${icon('refresh')}${state.read.busy ? `<span class="desk-only-inline">读取中 </span>${state.read.done}/${state.read.total}` : '一键读取'}</button>
         <button type="button" class="primary" data-action="goto-draft">${icon('plus')}添加站点</button>
       </div>
     </div>
@@ -342,6 +382,7 @@ export function sitesReadPanel(state: WindowState): string {
   const allPicked = readable.length > 0 && pickedCount === readable.length;
   // 待补读：尚无成功读取记录的站点（未读取或上次失败）
   const needRead = readable.filter((site) => !lastReadOf(state, site)?.ok).length;
+  const staleCount = readable.filter((site) => isSiteStaleForRead(site)).length;
   const summary = readable.length > 0
     ? `<div class="read-summary"><span class="pill ok">${readable.length - needRead} 个已读取</span><span class="pill ${needRead > 0 ? 'warn' : 'muted'}">${needRead} 个待补读</span></div>`
     : '';
@@ -361,6 +402,7 @@ export function sitesReadPanel(state: WindowState): string {
     ${summary}
     <div class="toolbar">
       <button type="button" class="primary" data-action="read-all" ${state.read.busy || pickedCount === 0 ? 'disabled' : ''}>${state.read.busy ? '读取中…' : `读取选中 ${pickedCount} 个站点`}${icon('refresh')}</button>
+      <button type="button" class="ghost" data-action="read-stale" title="仅读取未成功或超过 12 小时未更新的启用站点" ${state.read.busy || staleCount === 0 ? 'disabled' : ''}>仅补读 (${staleCount})</button>
       <button type="button" class="ghost" data-action="read-select-all" ${state.read.busy || readable.length === 0 ? 'disabled' : ''}>${allPicked ? '取消全选' : '全选'}</button>
       ${progress}
     </div>

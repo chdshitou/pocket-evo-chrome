@@ -11,6 +11,8 @@ export function searchDownloadLinks(html: string, detailUrl: string): string[] {
       if (url.origin !== detail.origin || !/^https?:$/.test(url.protocol)) continue;
       if (!/(?:^|\/)(?:download|down|dl|get_torrent)\.php$|\.torrent$|\/(?:download|download_torrent)(?:\/|$)/i.test(url.pathname)
         && url.searchParams.get('action') !== 'download') continue;
+      // Gazelle 站（GPW / HD-F 等）常并列 [DL | FL]，其中 FL 带 usetoken=1 会消耗免费令牌，排除之
+      if (url.searchParams.get('usetoken') === '1') continue;
       if (torrentId) {
         const downloadId = url.searchParams.get('id') ?? url.searchParams.get('torrentid')
           ?? url.pathname.match(/\/(?:download|download_torrent)\/(\d+)/)?.[1];

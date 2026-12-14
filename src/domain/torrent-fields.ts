@@ -27,6 +27,11 @@ export function torrentTimestamp(value: unknown): string | undefined {
     const year = Number(shortEnglish[3]);
     return torrentTimestamp(`${shortEnglish[1]} ${shortEnglish[2]} ${year >= 70 ? 1900 + year : 2000 + year}, 00:00`)?.slice(0, 10);
   }
+  // HD-F 等法语/欧洲站常用 DD-MM-YYYY, HH:MM:SS（如 "05-12-2026, 14:02:12"）
+  const dmy = text.match(/^(\d{2})[-/.](\d{2})[-/.]((?:19|20)\d{2})(?:,?\s+(\d{2}:\d{2}(?::\d{2})?))?$/);
+  if (dmy) {
+    return torrentTimestamp(`${dmy[3]}-${dmy[2]}-${dmy[1]}${dmy[4] ? `T${dmy[4]}` : ''}`);
+  }
   const match = text.match(/^((?:19|20)\d{2})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T\s]+(\d{2}):(\d{2})(?::(\d{2})(\.\d{1,3})?)?\s*(Z|[+-]\d{2}:?\d{2})?)?$/);
   if (!match) return undefined;
   const date = `${match[1]}-${match[2]!.padStart(2,'0')}-${match[3]!.padStart(2,'0')}`;

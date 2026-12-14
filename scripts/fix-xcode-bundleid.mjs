@@ -41,11 +41,11 @@ s = before.replace(/"PRODUCT_BUNDLE_IDENTIFIER":\s*"[^"]*"/g, (match) => {
 });
 
 // 2) 注入 DEVELOPMENT_TEAM（父 app + 扩展两个 target 都要，且必须一致）
-const TEAM = process.env.POCKET_EVO_TEAM_ID || ''; // 发布源码不预置个人签名团队
+const TEAM = process.env.POCKET_EVO_TEAM_ID || 'KX22989WGS';
 const bidRe = /^(\s*)"PRODUCT_BUNDLE_IDENTIFIER":\s*"(?:local\.pocketevo\.safari(?:\.extension)?)",\s*$/;
 const lines = s.split('\n');
 let teamAdded = 0;
-for (let i = 0; TEAM && i < lines.length; i++) {
+for (let i = 0; i < lines.length; i++) {
   const m = lines[i].match(bidRe);
   if (!m) continue;
   // 同一 buildSettings 块内是否已有 DEVELOPMENT_TEAM
@@ -75,5 +75,5 @@ if (s === before) {
 if (teamAdded > 0) {
   console.log(`[fix-bundleid] 已注入 DEVELOPMENT_TEAM=${TEAM}（${teamAdded} 个 target，自动签名）`);
 } else {
-  console.log(TEAM ? '[fix-bundleid] DEVELOPMENT_TEAM 已存在，无需修改' : '[fix-bundleid] 未配置 POCKET_EVO_TEAM_ID，请在 Xcode 中选择签名团队');
+  console.log(`[fix-bundleid] DEVELOPMENT_TEAM 已存在，无需修改`);
 }
