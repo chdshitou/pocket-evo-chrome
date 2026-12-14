@@ -69,3 +69,24 @@ if (region.includes('ENABLE_OUTGOING_NETWORK_CONNECTIONS')) {
 if (s === before) {
   console.log('[fix-native] 工程无需修改');
 }
+
+// 3) 为 macOS App 与 Extension 的 Info.plist 注入 NSAppTransportSecurity（允许连接 HTTP 下载器，如 http://域名:端口）
+const macPlists = [
+  fileURLToPath(new URL(`../../pocket-evo-safari/Pocket Evo 站点导入/${EXTENSION_TARGET}/Info.plist`, import.meta.url)),
+  fileURLToPath(new URL('../../pocket-evo-safari/Pocket Evo 站点导入/Pocket Evo 站点导入/Info.plist', import.meta.url)),
+];
+const atsBlock = '\t<key>NSAppTransportSecurity</key>\n\t<dict>\n\t\t<key>NSAllowsArbitraryLoads</key>\n\t\t<true/>\n\t</dict>\n';
+for (const plistPath of macPlists) {
+  try {
+    const raw = await readFile(plistPath, 'utf8');
+    if (raw.includes('NSAppTransportSecurity')) continue;
+    const anchorIdx = raw.indexOf('<dict>\n');
+    if (anchorIdx === -1) continue;
+    const insertAt = anchorIdx + '<dict>\n'.length;
+    const next = `${raw.slice(0, insertAt)}${atsBlock}${raw.slice(insertAt)}`;
+    await writeFile(plistPath, next, 'utf8');
+    console.log(`[fix-native] 已注入 NSAppTransportSecurity: ${plistPath}`);
+  } catch (error) {
+    console.warn(`[fix-native] 注入 ATS 失败 (${plistPath})：${error.message}`);
+  }
+}
