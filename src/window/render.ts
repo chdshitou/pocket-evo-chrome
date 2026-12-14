@@ -13,7 +13,7 @@ import { draftPanel } from './panel-draft';
 import { sitesListPanel } from './panel-sites';
 import { downloaderPanel } from './panel-downloader';
 import { aboutPanel, backupPanel } from './panel-backup';
-import { appearancePanel, nativePanel, searchPerfPanel, tmdbSettingsPanel } from './panel-settings';
+import { appearancePanel, logsPanel, nativePanel, searchPerfPanel, tmdbSettingsPanel } from './panel-settings';
 
 const SECTIONS: Array<{ id: SectionId; label: string; icon: string }> = [
   { id: 'sites', label: '站点管理', icon: 'sites' },
@@ -93,6 +93,7 @@ function subTabs(state: WindowState): string {
       { id: 'tmdb', label: 'API 设置', icon: 'film' },
       { id: 'search', label: '搜索设置', icon: 'search' },
       { id: 'appearance', label: '外观设置', icon: 'sun' },
+      { id: 'logs', label: '运行日志', icon: 'info' },
       ...(state.nativeDebugUnlocked || state.settingsTab === 'native'
         ? [{ id: 'native', label: 'Native 自检', icon: 'plug' }]
         : []),
@@ -118,6 +119,7 @@ function sectionBody(state: WindowState): string {
   if (state.section === 'settings') {
     if (state.settingsTab === 'search') return searchPerfPanel(state);
     if (state.settingsTab === 'appearance') return appearancePanel(state);
+    if (state.settingsTab === 'logs') return logsPanel(state);
     if (state.settingsTab === 'native') return nativePanel(state);
     return state.settingsTab === 'tmdb' ? tmdbSettingsPanel(state) : downloaderPanel(state);
   }

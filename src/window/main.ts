@@ -89,7 +89,17 @@ import {
   toOriginPattern,
 } from '../browser/chrome-gateway';
 import { contextForTab, listSiteTabs } from '../browser/tab-context';
-import { createNativeHttpExecutor, nativeHttpExecutor, nativeMessagingSupported, runNativeSelfTest } from '../browser/native-gateway';
+import { createNativeDownloaderHttpExecutor, createNativeHttpExecutor, nativeHttpExecutor, nativeMessagingSupported, runNativeSelfTest } from '../browser/native-gateway';
+import {
+  appendAppLog,
+  createAppLogEntry,
+  formatAppLogsText,
+  filterAppLogs,
+  type AppLogFilter,
+  type AppLogLevel,
+  type AppLogScope,
+} from '../domain/app-log';
+import { loadAppLogs, saveAppLogs } from '../browser/log-gateway';
 import type { SiteTab } from '../browser/tab-context';
 import {
   collectBrowserEntries,
@@ -175,6 +185,74 @@ function createSiteHttp(timeoutMs = 20000): HttpExecutor {
 }
 
 const siteHttp: HttpExecutor = createSiteHttp(20000);
+
+function addAppLog(scope: AppLogScope, level: AppLogLevel, message: string, detail?: string): void {
+  const entry = createAppLogEntry(scope, level, message, detail);
+  state.appLogs = appendAppLog(state.appLogs, entry);
+  void saveAppLogs(state.appLogs);
+}
+
+/** 通知 Chrome background 同步 declarativeNetRequest 规则，移除下载器请求的 Origin / Referer */
+async function syncDownloaderDnrRules(): Promise<void> {
+  try {
+    if (typeof chrome === 'undefined' || typeof chrome.runtime?.sendMessage !== 'function') return;
+    await Promise.race([
+      new Promise<void>((resolve) => {
+        try {
+          chrome.runtime.sendMessage({ type: 'pocket-evo-sync-dnr' }, () => resolve());
+        } catch {
+          resolve();
+        }
+      }),
+      new Promise<void>((resolve) => setTimeout(resolve, 600)),
+    ]);
+  } catch { /* ignore */ }
+}
+
+/**
+ * 下载器专用 HttpExecutor：
+ * - Safari（macOS）优先走 native URLSession（无 Origin 且持久化 SID Cookie）；
+ * - Chrome / Edge 先同步 DNR 规则去掉 Origin/Referer 再走 fetch；
+ * - 所有请求自动记录脱敏后的状态码、耗时与响应摘要到运行日志。
+ */
+function createDownloaderHttp(label: string, timeoutMs = 20000): HttpExecutor {
+  const nativeDlExec = nativeSiteHttp ? createNativeDownloaderHttpExecutor(timeoutMs) : null;
+  return async (url, init) => {
+    const method = (init.method ?? 'GET').toUpperCase();
+    const startedAt = Date.now();
+    let channel = 'fetch';
+    const exec = async () => {
+      if (nativeDlExec) {
+        channel = 'safari-native';
+        try {
+          return await nativeDlExec(url, init);
+        } catch (error) {
+          if (!isNativeBridgeUnavailableError(error)) throw error;
+          channel = 'fetch-fallback';
+        }
+      }
+      await syncDownloaderDnrRules();
+      return httpExecutor(url, init);
+    };
+    try {
+      const res = await exec();
+      const elapsed = Date.now() - startedAt;
+      const bodyPreview = res.text.trim().slice(0, 160);
+      addAppLog(
+        'downloader',
+        res.ok ? 'info' : 'error',
+        `[${label}] ${method} ${url} -> HTTP ${res.status} (${elapsed}ms, ${channel})`,
+        bodyPreview ? `响应: ${bodyPreview}` : undefined,
+      );
+      return res;
+    } catch (error) {
+      const elapsed = Date.now() - startedAt;
+      const errMsg = error instanceof Error ? error.message : String(error);
+      addAppLog('downloader', 'error', `[${label}] ${method} ${url} 请求异常 (${elapsed}ms, ${channel})`, errMsg);
+      throw error;
+    }
+  };
+}
 /** 会话内各站点最近一次检索/读取响应耗时（毫秒）；失败/超时记高惩罚值，用于下次优先调度快站 */
 const siteLatencyMs = new Map<string, number>();
 
@@ -230,7 +308,7 @@ const DETAIL_RETRY_DELAY = 1200;
  *  「设置 → 搜索性能」里调节，这里不再各自硬编码 */
 const SECTION_IDS: SectionId[] = ['sites', 'search', 'settings', 'backup', 'about'];
 /** 设置页子 tab：hash 里的脏值回落下载器管理 */
-const SETTINGS_TAB_IDS: SettingsTabId[] = ['downloader', 'tmdb', 'search', 'appearance', 'native'];
+const SETTINGS_TAB_IDS: SettingsTabId[] = ['downloader', 'tmdb', 'search', 'appearance', 'logs', 'native'];
 
 declare global {
   interface Window {
@@ -606,7 +684,9 @@ function persistSites(): void {
 }
 
 function persistServers(): void {
-  void saveServers(state.downloader.servers).catch(() => undefined);
+  void saveServers(state.downloader.servers)
+    .then(() => syncDownloaderDnrRules())
+    .catch(() => undefined);
 }
 
 /* ---------- 启动 ---------- */
@@ -630,14 +710,22 @@ async function boot(): Promise<void> {
       return fallback;
     }
   };
-  const [sites, servers, tabs, granted, tmdbKey, omdbKey] = await Promise.all([
+  const [sites, servers, tabs, granted, tmdbKey, omdbKey, appLogs] = await Promise.all([
     settle(loadSites, []),
     settle(loadServers, []),
     settle(listSiteTabs, []),
     settle(hasImportPermission, false),
     settle(loadTmdbKey, ''),
     settle(loadOmdbKey, ''),
+    settle(loadAppLogs, []),
   ]);
+  state.appLogs = appLogs;
+  addAppLog(
+    'system',
+    'info',
+    `插件初始化完成（站点 ${sites.length} 个，下载器 ${servers.length} 个）`,
+    `环境: ${isSafariBrowser(navigator.userAgent) ? 'Safari' : 'Chromium'} · native: ${nativeSiteHttp ? 'on' : 'off'}`,
+  );
   state.sites = sites;
   // Native 自检默认探测站点库里第一个启用的站，省得手输
   if (!state.nativeProbeUrl) {
@@ -972,6 +1060,15 @@ async function runSearchTerm(keyword: string, note?: string): Promise<void> {
     state.searchHits = hits;
     state.searchErrors = errors;
     state.searchOutcomes = outcomes;
+    if (errors.length > 0) {
+      const errSummary = errors.slice(0, 8).map((err) => {
+        const siteName = state.sites.find((s) => s.id === err.siteId)?.name ?? err.siteId;
+        return `${siteName}: ${err.message}`;
+      }).join(' | ');
+      addAppLog('search', hits.length > 0 ? 'warn' : 'error', `搜索「${keyword}」完成：${hits.length} 条结果，${errors.length} 站失败`, errSummary);
+    } else {
+      addAppLog('search', 'info', `搜索「${keyword}」完成：共 ${hits.length} 条结果（${targets.length} 站）`);
+    }
     void chrome.storage.local.set({ [SEARCH_CACHE_KEY]: { keyword, hits, errors, at: Date.now() } }).catch(() => undefined);
     setMessage(searchNote ?? (hits.length === 0 && errors.length === 0 ? '没有搜索结果' : null));
     void hydrateMedia(hits);
@@ -1655,6 +1752,15 @@ async function readSiteTargets(targets: StoredSite[], doneMessage: string): Prom
   state.read.busy = false;
   state.read.current = null;
   persistSites();
+  const readEntries = Object.entries(state.read.results);
+  const readFail = readEntries.filter(([, item]) => !item.ok);
+  const failDetail = readFail.slice(0, 8).map(([id, item]) => `${state.sites.find((s) => s.id === id)?.name ?? id}: ${item.message}`).join(' | ');
+  addAppLog(
+    'site',
+    readFail.length > 0 ? 'warn' : 'info',
+    `站点读取完成：成功 ${readEntries.length - readFail.length}/${readEntries.length}`,
+    failDetail || undefined,
+  );
   setMessage(doneMessage);
   paint();
 }
@@ -1907,11 +2013,12 @@ async function pushSelected(): Promise<void> {
       filename = grabbed.filename;
     }
     const targets = view.servers.filter((server) => view.selectedIds.includes(server.id));
+    const dlHttp = createDownloaderHttp('弹窗推送');
     view.results = await pushTorrentToMany(targets, {
       base64,
       filename,
       savePath: view.pushDirectory || undefined,
-    }, httpExecutor);
+    }, dlHttp);
     const okCount = view.results.filter((result) => result.ok).length;
     view.message = `推送完成：${okCount}/${view.results.length} 成功`;
     if (pendingPayload) {
@@ -1944,8 +2051,8 @@ async function pushSearchResult(): Promise<void> {
   try {
     const http = withRequestTimeout(siteHttp, state.searchPerf.siteTimeoutSec * 1000);
     const torrent = await grabSearchTorrent(site, pending.hit, http, state.searchPerf.siteTimeoutSec);
-    const result = await pushTorrent(server, { ...torrent, savePath: pending.directory || undefined },
-      withRequestTimeout(httpExecutor, state.searchPerf.siteTimeoutSec * 1000));
+    const dlHttp = withRequestTimeout(createDownloaderHttp(`推种:${server.name}`, state.searchPerf.siteTimeoutSec * 1000), state.searchPerf.siteTimeoutSec * 1000);
+    const result = await pushTorrent(server, { ...torrent, savePath: pending.directory || undefined }, dlHttp);
     if (!result.ok) throw new Error(result.message);
     setMessage(`已推送「${pending.hit.title}」到 ${server.name} · ${pending.directory || '下载器自身默认目录'}${result.message !== '已推送' ? `；${result.message}` : ''}`);
     state.searchPush = null;
@@ -2056,7 +2163,8 @@ async function testServer(id: string): Promise<void> {
   view.testingId = id;
   paint();
   try {
-    view.testResults[id] = await testConnection(server, httpExecutor);
+    const dlHttp = createDownloaderHttp(`测试:${server.name}`);
+    view.testResults[id] = await testConnection(server, dlHttp);
   } catch (error) {
     view.testResults[id] = { ok: false, message: error instanceof Error ? error.message : '连接失败' };
   } finally {
@@ -3289,6 +3397,28 @@ function wire(): void {
     root.querySelector<HTMLTextAreaElement>('[data-native-cookie]')
       ?.addEventListener('input', (event) => {
         state.nativeProbeCookie = (event.target as HTMLTextAreaElement).value;
+      });
+    for (const button of root.querySelectorAll<HTMLButtonElement>('[data-log-filter]')) {
+      button.addEventListener('click', () => {
+        state.appLogFilter = (button.dataset.logFilter as AppLogFilter) || 'all';
+        paint();
+      });
+    }
+    root.querySelector<HTMLButtonElement>('[data-action="logs-copy"]')
+      ?.addEventListener('click', () => {
+        const text = formatAppLogsText(filterAppLogs(state.appLogs, state.appLogFilter));
+        if (!text) return;
+        void navigator.clipboard?.writeText(text).then(
+          () => { setMessage('已复制运行日志到剪贴板'); paint(); },
+          () => { setMessage('复制失败，请检查剪贴板权限'); paint(); },
+        );
+      });
+    root.querySelector<HTMLButtonElement>('[data-action="logs-clear"]')
+      ?.addEventListener('click', () => {
+        state.appLogs = [];
+        void saveAppLogs([]);
+        setMessage('已清空运行日志');
+        paint();
       });
   }
   for (const button of root.querySelectorAll<HTMLButtonElement>('[data-action="toggle-nav"]')) {

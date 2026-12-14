@@ -106,6 +106,14 @@ function pickPath(payloadPath?: string, serverPath?: string): string | undefined
   return payloadPath || serverPath || undefined;
 }
 
+function qbittorrentLoginError(login: HttpResponse): string {
+  const body = login.text.trim();
+  if (login.status === 403) {
+    return `登录失败（HTTP 403${body ? `：${body}` : ''}，可能是 qBittorrent CSRF/Origin/Host 校验或 IP 封禁）`;
+  }
+  return `登录失败（HTTP ${login.status}${body ? `：${body}` : ''}）`;
+}
+
 async function qbittorrentPush(server: DownloaderServer, payload: TorrentPayload, http: HttpExecutor): Promise<PushResult> {
   const base = trimBase(server.url);
   const login = await http(`${base}/api/v2/auth/login`, {
@@ -115,7 +123,7 @@ async function qbittorrentPush(server: DownloaderServer, payload: TorrentPayload
     body: new URLSearchParams({ username: server.username ?? '', password: server.password ?? '' }).toString(),
   });
   if (login.text.trim() !== 'Ok.') {
-    return { serverId: server.id, ok: false, message: `登录失败（${login.status}）` };
+    return { serverId: server.id, ok: false, message: qbittorrentLoginError(login) };
   }
   const form = new FormData();
   form.append('torrents', new Blob([base64ToBytes(payload.base64)], { type: 'application/x-bittorrent' }), payload.filename ?? 'pocket-evo.torrent');
@@ -243,9 +251,17 @@ export async function testConnection(server: DownloaderServer, http: HttpExecuto
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ username: server.username ?? '', password: server.password ?? '' }).toString(),
       });
-      if (login.text.trim() !== 'Ok.') return { ok: false, message: '登录失败' };
+      if (login.text.trim() !== 'Ok.') return { ok: false, message: qbittorrentLoginError(login) };
       const version = await http(`${base}/api/v2/app/version`, { method: 'GET', credentials: 'include' });
-      return { ok: version.ok, message: version.ok ? `qBittorrent ${version.text.trim()}` : `HTTP ${version.status}` };
+      if (!version.ok) {
+        return {
+          ok: false,
+          message: version.status === 403
+            ? `认证后访问被拒（HTTP 403，请检查 qBittorrent CSRF/Host 验证或 Cookie）`
+            : `HTTP ${version.status}`,
+        };
+      }
+      return { ok: true, message: `qBittorrent ${version.text.trim()}` };
     }
     if (server.kind === 'transmission') {
       let response = await transmissionRpc(server, 'session-get', {}, http);

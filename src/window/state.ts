@@ -17,11 +17,12 @@ import { DEFAULT_GLASS_CONFIG, type GlassConfig } from '../domain/glass-config';
 import type { SearchSitePreset } from '../domain/search-presets';
 import type { UpdateReleaseInfo } from '../domain/update-check';
 import type { DownloaderView } from '../downloader/render';
+import type { AppLogEntry, AppLogFilter } from '../domain/app-log';
 import type { SiteTab } from '../browser/tab-context';
 import type { NativeSelfTest } from '../browser/native-gateway';
 
 export type SectionId = 'sites' | 'search' | 'settings' | 'backup' | 'about';
-export type SettingsTabId = 'downloader' | 'tmdb' | 'search' | 'appearance' | 'native';
+export type SettingsTabId = 'downloader' | 'tmdb' | 'search' | 'appearance' | 'logs' | 'native';
 /** 外观主题：浅色 / 深色，由页面统一调度（documentElement data-theme） */
 export type ThemeId = 'system' | 'light' | 'dark';
 export type SitesTabId = 'list' | 'import' | 'read' | 'draft';
@@ -51,6 +52,9 @@ export interface WindowState {
   nativeTestBusy: boolean;
   /** 是否通过连点版本号解锁了 Native 自检开发者面板 */
   nativeDebugUnlocked: boolean;
+  /** 运行日志列表与当前筛选条件 */
+  appLogs: AppLogEntry[];
+  appLogFilter: AppLogFilter;
   /** 外观主题：浅色 / 深色 */
   theme: ThemeId;
   /** 玻璃质感效果是否启用 */
@@ -292,6 +296,8 @@ export function createWindowState(): WindowState {
     nativeTest: null,
     nativeTestBusy: false,
     nativeDebugUnlocked: false,
+    appLogs: [],
+    appLogFilter: 'all',
     theme: 'system',
     glassEnabled: true,
     glassConfig: { ...DEFAULT_GLASS_CONFIG },

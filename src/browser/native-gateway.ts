@@ -71,13 +71,16 @@ export interface NativeFetchResult {
   ok: boolean;
   status: number;
   text: string;
+  headers?: Record<string, string>;
   truncated?: boolean;
   error?: string;
 }
 
 export interface NativeFetchInit {
+  action?: 'fetch' | 'fetch-downloader';
   method?: string;
   body?: string;
+  bodyBase64?: string;
 }
 
 /** 让 appex 代发一次 HTTP 请求；原生代码不受浏览器 forbidden header 约束，Cookie 头能原样带上 */
@@ -88,7 +91,7 @@ export async function nativeFetch(
   init: NativeFetchInit = {},
 ): Promise<NativeFetchResult> {
   const message: Record<string, unknown> = {
-    action: 'fetch',
+    action: init.action ?? 'fetch',
     url,
     headers,
     timeout: timeoutMs / 1000,
@@ -96,6 +99,7 @@ export async function nativeFetch(
   // 只为非 GET / 带 body 的请求附带 method/body，保持默认 GET 的消息体与自检一致
   if (init.method && init.method !== 'GET') message.method = init.method;
   if (init.body != null) message.body = init.body;
+  if (init.bodyBase64 != null) message.bodyBase64 = init.bodyBase64;
   const response = await sendNativeMessage<NativeFetchResult>(message);
   if (!response || typeof response !== 'object') throw new Error('native messaging 返回异常');
   return response;
@@ -151,6 +155,47 @@ export function createNativeHttpExecutor(timeoutMs = 20000): HttpExecutor {
 }
 
 export const nativeHttpExecutor: HttpExecutor = createNativeHttpExecutor(20000);
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+/** 下载器专用的 Safari native HttpExecutor：支持 FormData 转 bodyBase64，自动持久化 SID Cookie 且不带 Origin 触发 qB 403 */
+export function createNativeDownloaderHttpExecutor(timeoutMs = 20000): HttpExecutor {
+  return async (url, init) => {
+    const headers = normalizeHeaders(init?.headers);
+    let body = bodyToString(init?.body);
+    let bodyBase64: string | undefined;
+    if (body === undefined && init?.body != null && typeof Response !== 'undefined') {
+      const encoded = new Response(init.body);
+      const ct = encoded.headers.get('content-type');
+      if (ct && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
+        headers['Content-Type'] = ct;
+      }
+      const buffer = await encoded.arrayBuffer();
+      bodyBase64 = bytesToBase64(new Uint8Array(buffer));
+    }
+    const result = await nativeFetch(url, headers, timeoutMs, {
+      action: 'fetch-downloader',
+      method: init?.method,
+      body,
+      bodyBase64,
+    });
+    if (result.error && !result.ok) throw new Error(result.error);
+    const respHeaders = result.headers ?? {};
+    return {
+      status: result.status,
+      ok: result.ok,
+      text: result.text,
+      getHeader: (name: string) => respHeaders[name.toLowerCase()] ?? null,
+    };
+  };
+}
 
 export interface NativeSelfTest {
   supported: boolean;

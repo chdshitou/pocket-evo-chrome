@@ -1,5 +1,12 @@
 import { SEARCH_PERF_FIELDS, searchPerfDiff } from '../domain/search-perf';
 import { GLASS_PRESETS, detectGlassPreset } from '../domain/glass-config';
+import {
+  APP_LOG_LEVEL_LABELS,
+  APP_LOG_SCOPE_LABELS,
+  filterAppLogs,
+  formatLogTime,
+  type AppLogFilter,
+} from '../domain/app-log';
 import type { ThemeId, WindowState } from './state';
 import { attr, escapeHtml } from './html';
 import { icon } from './icons';
@@ -147,5 +154,45 @@ export function searchPerfPanel(state: WindowState): string {
       <button type="button" class="primary" data-action="search-perf-save">保存设置</button>
       <button type="button" class="ghost" data-action="search-perf-reset" ${changed.length === 0 ? 'disabled' : ''}>恢复默认</button>
     </div>
+  </div>`;
+}
+
+const LOG_FILTERS: Array<{ id: AppLogFilter; label: string }> = [
+  { id: 'all', label: '全部' },
+  { id: 'error', label: '仅异常' },
+  { id: 'downloader', label: '下载器' },
+  { id: 'search', label: '聚合搜索' },
+  { id: 'site', label: '站点读取' },
+  { id: 'system', label: '系统' },
+];
+
+/** 运行日志面板：集中展示下载器、搜索、站点读取及异常报文，支持筛选与一键复制排查 */
+export function logsPanel(state: WindowState): string {
+  const visible = filterAppLogs(state.appLogs, state.appLogFilter);
+  const filters = LOG_FILTERS.map((item) => {
+    const active = state.appLogFilter === item.id;
+    return `<button type="button" class="chip${active ? ' on' : ''}" data-log-filter="${item.id}" aria-pressed="${active}">${item.label}</button>`;
+  }).join('');
+  const list = visible.length
+    ? `<ul class="log-list">${visible.map((entry) => `<li class="log-item level-${entry.level}">
+        <div class="log-item-head">
+          <span class="log-badge level-${entry.level}">${APP_LOG_LEVEL_LABELS[entry.level]}</span>
+          <span class="log-scope">${escapeHtml(APP_LOG_SCOPE_LABELS[entry.scope])}</span>
+          <span class="log-time">${formatLogTime(entry.at)}</span>
+        </div>
+        <div class="log-msg">${escapeHtml(entry.message)}</div>
+        ${entry.detail ? `<pre class="log-detail">${escapeHtml(entry.detail)}</pre>` : ''}
+      </li>`).join('')}</ul>`
+    : `<p class="empty-hint">${state.appLogs.length ? '当前筛选条件下没有日志。' : '暂无运行日志；执行下载器测试、推种、聚合搜索或站点读取后会自动记录。'}</p>`;
+  return `<div class="subpanel log-panel">
+    <div class="log-toolbar">
+      <div class="log-filters" role="group" aria-label="日志分类筛选">${filters}</div>
+      <div class="log-actions">
+        <button type="button" class="ghost" data-action="logs-copy" ${visible.length === 0 ? 'disabled' : ''}>${icon('copy')}复制日志</button>
+        <button type="button" class="ghost" data-action="logs-clear" ${state.appLogs.length === 0 ? 'disabled' : ''}>${icon('trash')}清空</button>
+      </div>
+    </div>
+    <p class="setting-note">仅保留最近 200 条记录，自动脱敏密码、Cookie 与 API Key。遇到 403 或连接异常时可复制日志排查。</p>
+    ${list}
   </div>`;
 }

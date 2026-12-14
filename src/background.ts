@@ -14,14 +14,88 @@ function clearLegacyReturnHint(): void {
   try { chrome.storage.local.remove('pocketEvo.returnHint'); } catch { /* ignore */ }
 }
 
+const DOWNLOADER_STORAGE_KEY = 'pocketEvo.downloaders';
+const DOWNLOADER_DNR_RULE_BASE = 9001;
+const DOWNLOADER_DNR_RULE_MAX = 9199;
+
+/** 为已配置的下载器 origin 同步 declarativeNetRequest 规则：移除本扩展发起请求时的 Origin / Referer，避免 qBittorrent 4.3.9 CSRF 校验返回 403 */
+async function syncDownloaderDnrRules(): Promise<{ ok: boolean; count: number; error?: string }> {
+  if (typeof chrome === 'undefined' || !chrome.declarativeNetRequest?.updateDynamicRules) {
+    return { ok: false, count: 0, error: '当前浏览器不支持 declarativeNetRequest' };
+  }
+  try {
+    const stored = await chrome.storage.local.get(DOWNLOADER_STORAGE_KEY);
+    const raw = stored[DOWNLOADER_STORAGE_KEY];
+    let servers: Array<{ url?: string }> = [];
+    if (typeof raw === 'string' && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) servers = parsed;
+      } catch { /* ignore */ }
+    } else if (Array.isArray(raw)) {
+      servers = raw;
+    }
+    const origins = Array.from(new Set(servers.map((item) => {
+      try {
+        const parsed = new URL(String(item?.url ?? '').trim());
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.origin : '';
+      } catch {
+        return '';
+      }
+    }).filter(Boolean))).slice(0, DOWNLOADER_DNR_RULE_MAX - DOWNLOADER_DNR_RULE_BASE + 1);
+
+    const existing = await chrome.declarativeNetRequest.getDynamicRules();
+    const removeRuleIds = existing
+      .map((rule) => rule.id)
+      .filter((id) => id >= DOWNLOADER_DNR_RULE_BASE && id <= DOWNLOADER_DNR_RULE_MAX);
+
+    const initiator = chrome.runtime?.id;
+    const addRules = origins.map((origin, index) => ({
+      id: DOWNLOADER_DNR_RULE_BASE + index,
+      priority: 1,
+      action: {
+        type: 'modifyHeaders' as chrome.declarativeNetRequest.RuleActionType,
+        requestHeaders: [
+          { header: 'origin', operation: 'remove' as chrome.declarativeNetRequest.HeaderOperation },
+          { header: 'referer', operation: 'remove' as chrome.declarativeNetRequest.HeaderOperation },
+        ],
+      },
+      condition: {
+        urlFilter: `|${origin}/*`,
+        ...(initiator ? { initiatorDomains: [initiator] } : {}),
+        resourceTypes: ['xmlhttprequest' as chrome.declarativeNetRequest.ResourceType, 'other' as chrome.declarativeNetRequest.ResourceType],
+      },
+    }));
+
+    await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules });
+    return { ok: true, count: addRules.length };
+  } catch (error) {
+    return { ok: false, count: 0, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 chrome.runtime.onInstalled.addListener(enableActionSidePanel);
 chrome.runtime.onStartup.addListener(clearLegacyReturnHint);
 chrome.runtime.onInstalled.addListener(clearLegacyReturnHint);
+chrome.runtime.onStartup.addListener(() => { void syncDownloaderDnrRules(); });
+chrome.runtime.onInstalled.addListener(() => { void syncDownloaderDnrRules(); });
+if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName === 'local' && DOWNLOADER_STORAGE_KEY in changes) {
+      void syncDownloaderDnrRules();
+    }
+  });
+}
 enableActionSidePanel();
 clearLegacyReturnHint();
+void syncDownloaderDnrRules();
 
 // 悬浮窗 content script 请求打开独立窗口（background 无 import，仅做 tabs 跳转）
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message && message.type === 'pocket-evo-sync-dnr') {
+    void syncDownloaderDnrRules().then((result) => sendResponse(result));
+    return true;
+  }
   if (message && message.type === 'pocket-evo-open-window') {
     const section = typeof message.section === 'string' ? message.section : '';
     const hash = section === 'downloader' ? '#settings/downloader'
