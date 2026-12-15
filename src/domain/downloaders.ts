@@ -163,17 +163,30 @@ function btoaSafe(value: string): string {
   return Buffer.from(value, 'utf8').toString('base64');
 }
 
+async function transmissionRpcWithSession(
+  server: DownloaderServer,
+  method: string,
+  args: Record<string, unknown>,
+  http: HttpExecutor,
+  initialSessionId?: string | null,
+): Promise<{ response: HttpResponse; sessionId: string | null }> {
+  let sessionId = initialSessionId ?? null;
+  let response = await transmissionRpc(server, method, args, http, sessionId);
+  for (let attempt = 0; attempt < 2 && response.status === 409; attempt += 1) {
+    const nextId = response.getHeader('X-Transmission-Session-Id');
+    if (!nextId) break;
+    sessionId = nextId;
+    response = await transmissionRpc(server, method, args, http, sessionId);
+  }
+  return { response, sessionId };
+}
+
 async function transmissionPush(server: DownloaderServer, payload: TorrentPayload, http: HttpExecutor): Promise<PushResult> {
   const args: Record<string, unknown> = { metainfo: payload.base64 };
   const savePath = pickPath(payload.savePath, server.defaultDirectory);
   if (savePath) args['download-dir'] = savePath;
   if (payload.paused) args.paused = true;
-  let sessionId: string | null = null;
-  let response = await transmissionRpc(server, 'torrent-add', args, http);
-  if (response.status === 409) {
-    sessionId = response.getHeader('X-Transmission-Session-Id');
-    response = await transmissionRpc(server, 'torrent-add', args, http, sessionId);
-  }
+  const { response, sessionId } = await transmissionRpcWithSession(server, 'torrent-add', args, http);
   if (!response.ok) return { serverId: server.id, ok: false, message: `HTTP ${response.status}` };
   try {
     const parsed = JSON.parse(response.text) as { result?: string; arguments?: {
@@ -264,8 +277,10 @@ export async function testConnection(server: DownloaderServer, http: HttpExecuto
       return { ok: true, message: `qBittorrent ${version.text.trim()}` };
     }
     if (server.kind === 'transmission') {
-      let response = await transmissionRpc(server, 'session-get', {}, http);
-      if (response.status === 409) response = await transmissionRpc(server, 'session-get', {}, http, response.getHeader('X-Transmission-Session-Id'));
+      const { response } = await transmissionRpcWithSession(server, 'session-get', {}, http);
+      if (response.status === 409) {
+        return { ok: false, message: 'HTTP 409（未获取到 X-Transmission-Session-Id，请检查反向代理是否剥离了该响应头）' };
+      }
       return { ok: response.ok, message: response.ok ? 'Transmission 已连接' : `HTTP ${response.status}` };
     }
     const response = await http(`${base}/jsonrpc`, aria2Body(server, 'aria2.getVersion', []));

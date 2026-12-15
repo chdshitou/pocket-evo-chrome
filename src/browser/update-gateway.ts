@@ -7,6 +7,7 @@ import {
 const UPDATE_CACHE_KEY = 'pocketEvo.updateCheck.v1';
 
 export interface StoredUpdateCache {
+  appVersion?: string | null;
   checkedAt: number | null;
   latest: UpdateReleaseInfo | null;
   dismissedVersion: string | null;
@@ -17,15 +18,16 @@ export async function loadUpdateCache(): Promise<StoredUpdateCache> {
     const stored = await chrome.storage.local.get(UPDATE_CACHE_KEY);
     const raw = stored[UPDATE_CACHE_KEY] as Partial<StoredUpdateCache> | undefined;
     if (!raw || typeof raw !== 'object') {
-      return { checkedAt: null, latest: null, dismissedVersion: null };
+      return { appVersion: null, checkedAt: null, latest: null, dismissedVersion: null };
     }
     return {
+      appVersion: typeof raw.appVersion === 'string' ? raw.appVersion : null,
       checkedAt: typeof raw.checkedAt === 'number' && Number.isFinite(raw.checkedAt) ? raw.checkedAt : null,
       latest: raw.latest && typeof raw.latest === 'object' && typeof raw.latest.version === 'string' ? raw.latest : null,
       dismissedVersion: typeof raw.dismissedVersion === 'string' ? raw.dismissedVersion : null,
     };
   } catch {
-    return { checkedAt: null, latest: null, dismissedVersion: null };
+    return { appVersion: null, checkedAt: null, latest: null, dismissedVersion: null };
   }
 }
 

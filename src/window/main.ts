@@ -238,11 +238,12 @@ function createDownloaderHttp(label: string, timeoutMs = 20000): HttpExecutor {
       const res = await exec();
       const elapsed = Date.now() - startedAt;
       const bodyPreview = res.text.trim().slice(0, 160);
+      const isTrHandshake = res.status === 409 && url.includes('/transmission/rpc');
       addAppLog(
         'downloader',
-        res.ok ? 'info' : 'error',
-        `[${label}] ${method} ${url} -> HTTP ${res.status} (${elapsed}ms, ${channel})`,
-        bodyPreview ? `响应: ${bodyPreview}` : undefined,
+        res.ok || isTrHandshake ? 'info' : 'error',
+        `[${label}] ${method} ${url} -> HTTP ${res.status}${isTrHandshake ? ' (获取 Session-Id)' : ''} (${elapsed}ms, ${channel})`,
+        bodyPreview && !isTrHandshake ? `响应: ${bodyPreview}` : undefined,
       );
       return res;
     } catch (error) {
@@ -465,13 +466,14 @@ async function checkForUpdates(manual: boolean): Promise<void> {
     state.updateCheckedAt = Date.now();
     state.updateInfo = outcome.latest;
     state.updateError = null;
+    const current = chrome.runtime?.getManifest?.().version ?? '';
     await saveUpdateCache({
+      appVersion: current,
       checkedAt: state.updateCheckedAt,
       latest: state.updateInfo,
       dismissedVersion: state.updateDismissedVersion,
     });
     if (manual) {
-      const current = chrome.runtime?.getManifest?.().version ?? '';
       if (isNewerVersion(outcome.latest?.version, current)) {
         setMessage(`发现新版本 v${outcome.latest!.version}`);
       } else {
@@ -488,6 +490,7 @@ function dismissUpdate(): void {
   if (!state.updateInfo) return;
   state.updateDismissedVersion = state.updateInfo.version;
   void saveUpdateCache({
+    appVersion: chrome.runtime?.getManifest?.().version ?? '',
     checkedAt: state.updateCheckedAt,
     latest: state.updateInfo,
     dismissedVersion: state.updateDismissedVersion,
@@ -805,20 +808,23 @@ async function boot(): Promise<void> {
   state.ready = true;
   if (failures.length > 0) setMessage(`部分数据加载失败：${failures[0]}`);
   paint();
-  if (!pendingPayload) void detectLinks();
+  if (!pendingPayload && location.protocol !== 'pocketevo:') void detectLinks(false);
   // 旧缓存中已经尝试过但缺第一季评分的整剧，重开时只补外部资料，不访问 PT 详情页。
   const missingCachedRating = groupDisplayHits(state.searchHits).some(group => group.series
     && group.hits.every(hit => hit.seriesInfoChecked)
     && !group.hits.some(hit => !!hit.seriesInfo?.doubanRating)
     && !firstSeasonHits(group).some(hit => !!hit.doubanRating));
   if (missingCachedRating) void hydrateSeriesHeaders(state.searchHits).then(persistSearchCache).catch(() => undefined);
-  // 启动后静默读取更新缓存，每 24 小时最多自动检查一次 GitHub Releases
+  // 启动后静默读取更新缓存：若当前版本已更新或缓存已过期，立即清理过时提示并重新检查
   void loadUpdateCache().then((cached) => {
-    state.updateInfo = cached.latest;
-    state.updateCheckedAt = cached.checkedAt;
-    state.updateDismissedVersion = cached.dismissedVersion;
+    const current = chrome.runtime?.getManifest?.().version ?? '';
+    const upgraded = Boolean(current && cached.appVersion && cached.appVersion !== current);
+    const staleBanner = !isNewerVersion(cached.latest?.version, current);
+    state.updateInfo = upgraded || staleBanner ? null : cached.latest;
+    state.updateCheckedAt = upgraded ? null : cached.checkedAt;
+    state.updateDismissedVersion = upgraded ? null : cached.dismissedVersion;
     paint();
-    if (shouldAutoCheckUpdate(cached.checkedAt)) {
+    if (upgraded || shouldAutoCheckUpdate(cached.checkedAt)) {
       void checkForUpdates(false);
     }
   });
@@ -1960,16 +1966,18 @@ async function addCurrentPage(): Promise<void> {
 
 /* ---------- 下载器管理 ---------- */
 
-async function detectLinks(): Promise<void> {
+async function detectLinks(explicit = true): Promise<void> {
   state.downloader.busy = 'detect';
   state.downloader.message = null;
-  paint();
+  if (explicit) paint();
   try {
     const tab = await getActiveTab();
     state.downloader.tabHost = tab.host;
     if (!tab.tabId || !tab.url) {
       state.downloader.links = [];
-      state.downloader.message = '无法访问当前标签页';
+      state.downloader.message = explicit && location.protocol !== 'pocketevo:'
+        ? '未检测到打开的站点标签页，可在下方手动粘贴种子链接'
+        : null;
     } else {
       const html = await readPageHtml(tab.tabId);
       const links = extractTorrentLinks(html, tab.url);
@@ -1978,7 +1986,7 @@ async function detectLinks(): Promise<void> {
       state.downloader.message = null;
     }
   } catch (error) {
-    state.downloader.message = error instanceof Error ? error.message : '检测失败';
+    state.downloader.message = explicit ? (error instanceof Error ? error.message : '检测失败') : null;
   } finally {
     state.downloader.busy = 'idle';
     paint();
