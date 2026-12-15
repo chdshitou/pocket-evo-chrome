@@ -60,10 +60,7 @@ function menu(state: WindowState): string {
   const hasUpdate = isNewerVersion(state.updateInfo?.version, currentVersion);
   const items = SECTIONS.map((section) => {
     const active = state.section === section.id;
-    const badge = section.id === 'sites' ? String(state.sites.length)
-      : section.id === 'settings' ? String(state.downloader.servers.length)
-        : section.id === 'about' && hasUpdate ? '新'
-          : '';
+    const badge = section.id === 'about' && hasUpdate ? '新' : '';
     const badgeCls = section.id === 'about' && hasUpdate ? ' class="update-badge"' : '';
     return `<button type="button" class="menu-item${active ? ' on' : ''}" data-section="${section.id}" aria-current="${active}">
       ${icon(section.icon)}<span>${escapeHtml(section.label)}</span>${badge ? `<em${badgeCls}>${escapeHtml(badge)}</em>` : ''}

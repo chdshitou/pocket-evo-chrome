@@ -69,13 +69,15 @@ describe('独立窗口整体', () => {
     expect(output).not.toContain('subpanel');
   });
 
-  it('左侧菜单渲染五个功能分区，站点管理默认选中并带数量徽章', () => {
+  it('左侧菜单渲染五个功能分区，站点管理默认选中且不显示数字角标', () => {
     const output = windowHtml(state({ sites: [site(), site({ id: 'site_2', enabled: false })] }));
     const items = [...output.matchAll(/data-section="(\w+)"/g)].map((match) => match[1]);
     expect(items).toEqual(['sites', 'search', 'settings', 'backup', 'about']);
     expect(output).toContain('menu-item on" data-section="sites"');
-    expect(output).toMatch(/data-section="sites"[\s\S]*?<em>2<\/em>/);
-    expect(output).toContain('站点管理插件');
+    expect(output).not.toMatch(/data-section="sites"[\s\S]*?<\/button>[\s\S]*?<em>2<\/em>/);
+    expect(output).not.toMatch(/data-section="sites"[^>]*>[\s\S]*?<em>/);
+    expect(output).not.toMatch(/data-section="settings"[^>]*>[\s\S]*?<em>/);
+    expect(output).toContain('站点管理');
   });
 
   it('切换到设置分区后隐藏站点子 tab，标题保持简洁', () => {
