@@ -146,10 +146,14 @@ export function windowHtml(state: WindowState): string {
   const message = state.message
     ? `<div class="banner" role="status">${escapeHtml(state.message)}<button type="button" class="icon-button" data-action="dismiss-message" aria-label="关闭提示">${icon('close')}</button></div>`
     : '';
+  const toast = state.toast
+    ? `<div class="toast-pill" role="status" aria-live="polite" data-toast-pill>${icon('check')}<span>${escapeHtml(state.toast)}</span></div>`
+    : '';
   const backdrop = state.searchCompleted
     ? state.searchHits.find((hit) => typeof hit.backdropUrl === 'string' && /^https:\/\/image\.tmdb\.org\/t\/p\//.test(hit.backdropUrl))?.backdropUrl
     : undefined;
   return `<div class="win-shell${state.ready ? '' : ' loading'}${state.navHidden ? ' nav-hidden' : ''}">
+    ${toast}
     ${backdrop ? `<img class="win-backdrop" src="${attr(backdrop)}" alt="" aria-hidden="true">` : ''}
     ${menu(state)}
     ${state.navHidden ? `<button type="button" class="win-nav-restore" data-action="toggle-nav" title="显示左侧菜单栏" aria-label="显示左侧菜单栏">${icon('navShow')}</button>` : ''}

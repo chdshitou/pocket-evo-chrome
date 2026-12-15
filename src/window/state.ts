@@ -70,6 +70,7 @@ export interface WindowState {
   /** 左侧菜单栏是否隐藏（可随时切回，偏好持久化） */
   navHidden: boolean;
   message: string | null;
+  toast: string | null;
   sites: StoredSite[];
   /** 站点列表过滤词 */
   siteQuery: string;
@@ -308,6 +309,7 @@ export function createWindowState(): WindowState {
     updateDismissedVersion: null,
     navHidden: false,
     message: null,
+    toast: null,
     sites: [],
     siteQuery: '',
     siteTagFilter: null,

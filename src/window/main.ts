@@ -444,7 +444,7 @@ function handleVersionTap(): void {
     state.nativeDebugUnlocked = true;
     state.section = 'settings';
     state.settingsTab = 'native';
-    setMessage('已解锁开发者诊断（Native 自检）');
+    setToast('已解锁开发者诊断（Native 自检）');
     paint();
     return;
   }
@@ -475,9 +475,9 @@ async function checkForUpdates(manual: boolean): Promise<void> {
     });
     if (manual) {
       if (isNewerVersion(outcome.latest?.version, current)) {
-        setMessage(`发现新版本 v${outcome.latest!.version}`);
+        setToast(`发现新版本 v${outcome.latest!.version}`);
       } else {
-        setMessage(`当前已是最新版本（v${current}）`);
+        setToast(`当前已是最新版本（v${current}）`);
       }
     }
   } else if (manual) {
@@ -682,6 +682,18 @@ function setMessage(message: string | null): void {
   state.message = message;
 }
 
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+function setToast(message: string, durationMs = 2800): void {
+  if (toastTimer) clearTimeout(toastTimer);
+  state.toast = message;
+  toastTimer = setTimeout(() => {
+    toastTimer = null;
+    state.toast = null;
+    const el = root.querySelector<HTMLElement>('[data-toast-pill]');
+    if (el) el.remove();
+  }, durationMs);
+}
+
 function persistSites(): void {
   void saveSites(state.sites).catch(() => undefined);
 }
@@ -866,7 +878,7 @@ function deleteSite(id: string): void {
     persistSearchSitePresets();
   }
   persistSites();
-  setMessage('已删除站点');
+  setToast('已删除站点');
   paint();
 }
 
@@ -1466,7 +1478,7 @@ async function saveTmdbKeyFromInput(): Promise<void> {
   const key = input?.value.trim() ?? '';
   state.tmdbKey = key;
   await saveTmdbKey(key);
-  setMessage(key ? 'TMDB Key 已保存，正在补齐缺失的影片信息' : '已清除 TMDB Key');
+  setToast(key ? 'TMDB Key 已保存，正在补齐缺失的影片信息' : '已清除 TMDB Key');
   paint();
   if (key) void hydrateMedia(state.searchHits);
 }
@@ -1487,7 +1499,7 @@ async function saveSearchPerfFromInputs(): Promise<void> {
   }
   state.searchPerf = next;
   persistSearchPerf();
-  setMessage('搜索性能设置已保存');
+  setToast('搜索性能设置已保存');
   paint();
   if (state.searchHits.length > 0) void hydrateMedia(state.searchHits);
 }
@@ -1496,7 +1508,7 @@ async function saveSearchPerfFromInputs(): Promise<void> {
 async function resetSearchPerf(): Promise<void> {
   state.searchPerf = { ...DEFAULT_SEARCH_PERF };
   persistSearchPerf();
-  setMessage('已恢复默认搜索性能');
+  setToast('已恢复默认搜索性能');
   paint();
   if (state.searchHits.length > 0) void hydrateMedia(state.searchHits);
 }
@@ -1507,7 +1519,7 @@ async function saveOmdbKeyFromInput(): Promise<void> {
   const key = input?.value.trim() ?? '';
   state.omdbKey = key;
   await saveOmdbKey(key);
-  setMessage(key ? 'OMDb Key 已保存，正在补齐缺失的 IMDb 评分' : '已保存：IMDb 评分使用内置共享 Key');
+  setToast(key ? 'OMDb Key 已保存，正在补齐缺失的 IMDb 评分' : '已保存：IMDb 评分使用内置共享 Key');
   paint();
   void hydrateMedia(state.searchHits);
 }
@@ -1615,7 +1627,7 @@ function importCandidates(): void {
     added += 1;
   }
   if (added === 0) {
-    setMessage('没有新站点可导入');
+    setToast('没有新站点可导入');
     paint();
     return;
   }
@@ -1626,7 +1638,7 @@ function importCandidates(): void {
   });
   state.picked = [];
   persistSites();
-  setMessage(`已导入 ${added} 个站点${skipped ? `，跳过 ${skipped} 个重复站点` : ''}，打开站点登录后可在「一键读取」补全统计`);
+  setToast(`已导入 ${added} 个站点${skipped ? `，跳过 ${skipped} 个重复站点` : ''}，打开站点登录后可在「一键读取」补全统计`);
   paint();
 }
 
@@ -1645,7 +1657,7 @@ async function runProbe(): Promise<void> {
     && !record.hosts.some((host) => importedHosts.has(siteIdentity(host)))
     && !importedHosts.has(siteIdentity(record.id)));
   if (records.length === 0) {
-    setMessage('没有可探测的新站点（可能均已导入或未勾选）');
+    setToast('没有可探测的新站点（可能均已导入或未勾选）');
     paint();
     return;
   }
@@ -1678,7 +1690,7 @@ async function runProbe(): Promise<void> {
   state.probeBusy = false;
   persistSites();
   const imported = Object.values(state.probeResults).filter((result) => result.ok).length;
-  setMessage(`探测完成：${records.length} 个站点，导入 ${imported} 个可访问站点`);
+  setToast(`探测完成：${records.length} 个站点，导入 ${imported} 个可访问站点`);
   paint();
 }
 
@@ -1767,7 +1779,7 @@ async function readSiteTargets(targets: StoredSite[], doneMessage: string): Prom
     `站点读取完成：成功 ${readEntries.length - readFail.length}/${readEntries.length}`,
     failDetail || undefined,
   );
-  setMessage(doneMessage);
+  setToast(doneMessage);
   paint();
 }
 
@@ -1781,7 +1793,7 @@ async function readAll(): Promise<void> {
 async function readStale(): Promise<void> {
   const targets = state.sites.filter((site) => isSiteStaleForRead(site));
   if (targets.length === 0) {
-    setMessage('所有启用站点均在 12 小时内已成功读取，无需补读');
+    setToast('所有启用站点均在 12 小时内已成功读取，无需补读');
     paint();
     return;
   }
@@ -1919,7 +1931,7 @@ function saveDraft(): void {
     : result.sites;
   state.sites = nextSites;
   persistSites();
-  setMessage(editingId
+  setToast(editingId
     ? '已保存站点修改'
     : (result.created ? '已保存到站点库' : '已更新站点库中同源的站点'));
   state.draft = null;
@@ -2062,7 +2074,7 @@ async function pushSearchResult(): Promise<void> {
     const dlHttp = withRequestTimeout(createDownloaderHttp(`推种:${server.name}`, state.searchPerf.siteTimeoutSec * 1000), state.searchPerf.siteTimeoutSec * 1000);
     const result = await pushTorrent(server, { ...torrent, savePath: pending.directory || undefined }, dlHttp);
     if (!result.ok) throw new Error(result.message);
-    setMessage(`已推送「${pending.hit.title}」到 ${server.name} · ${pending.directory || '下载器自身默认目录'}${result.message !== '已推送' ? `；${result.message}` : ''}`);
+    setToast(`已推送「${pending.hit.title}」到 ${server.name} · ${pending.directory || '下载器自身默认目录'}${result.message !== '已推送' ? `；${result.message}` : ''}`);
     state.searchPush = null;
   } catch (error) {
     pending.error = error instanceof Error ? error.message : '推送失败';
@@ -2217,7 +2229,7 @@ async function exportBackup(): Promise<void> {
       .filter(([key]) => key.startsWith(BACKUP_STORAGE_PREFIX) && !BACKUP_EXCLUDED_KEYS.has(key)));
     const content = serializeFullBackup(storage);
     downloadBackup(backupFilename(), content);
-    setMessage(`已导出完整备份（${Object.keys(storage).length} 项），可在其它设备直接恢复；文件包含明文凭据`);
+    setToast(`已导出完整备份（${Object.keys(storage).length} 项），可在其它设备直接恢复；文件包含明文凭据`);
   } catch (error) {
     setMessage(error instanceof Error ? error.message : '备份导出失败');
   }
@@ -2306,7 +2318,7 @@ async function importBackup(file: File): Promise<void> {
     ])];
     persistSites();
     persistServers();
-    setMessage(`已恢复 ${sitesMerged.added} 个站点、${serversMerged.added} 个下载器`);
+    setToast(`已恢复 ${sitesMerged.added} 个站点、${serversMerged.added} 个下载器`);
   } catch (error) {
     setMessage(error instanceof Error ? error.message : '导入失败');
   } finally {
@@ -2329,7 +2341,7 @@ function clearAll(): void {
   persistSearchSitePresets();
   persistSites();
   persistServers();
-  setMessage('已清空数据');
+  setToast('已清空数据');
   paint();
 }
 
@@ -2466,7 +2478,7 @@ function wireSitesList(): void {
       if (!site || !host) return;
       site.address = `https://${host}`;
       persistSites();
-      setMessage(`已将「${site.name}」切换到 ${host}`);
+      setToast(`已将「${site.name}」切换到 ${host}`);
       paint();
     });
   }
@@ -2662,7 +2674,7 @@ function wireSearch(): void {
       if (target) {
         target.name = name;
         persistSearchSitePresets();
-        setMessage(`已将分组重命名为「${name}」`);
+        setToast(`已将分组重命名为「${name}」`);
       }
     } else {
       const selected = selectedSearchSites(state).map((site) => site.id);
@@ -2675,12 +2687,12 @@ function wireSearch(): void {
       if (existingByName) {
         existingByName.siteIds = selected;
         state.lastAppliedPresetId = existingByName.id;
-        setMessage(`已更新分组「${name}」（${selected.length} 站）`);
+        setToast(`已更新分组「${name}」（${selected.length} 站）`);
       } else {
         const created = { id: createPresetId(), name, siteIds: selected };
         state.searchSitePresets = [...state.searchSitePresets, created];
         state.lastAppliedPresetId = created.id;
-        setMessage(`已保存分组「${name}」（${selected.length} 站）`);
+        setToast(`已保存分组「${name}」（${selected.length} 站）`);
       }
       persistSearchSitePresets();
     }
@@ -2716,7 +2728,7 @@ function wireSearch(): void {
       if (!preset || selected.length === 0) return;
       preset.siteIds = selected;
       persistSearchSitePresets();
-      setMessage(`已将当前 ${selected.length} 个站点保存到分组「${preset.name}」`);
+      setToast(`已将当前 ${selected.length} 个站点保存到分组「${preset.name}」`);
       paint();
     });
   }
@@ -2729,7 +2741,7 @@ function wireSearch(): void {
       state.searchSitePresets = state.searchSitePresets.filter((item) => item.id !== presetId);
       if (state.lastAppliedPresetId === presetId) state.lastAppliedPresetId = null;
       persistSearchSitePresets();
-      setMessage(`已删除分组「${preset.name}」`);
+      setToast(`已删除分组「${preset.name}」`);
       paint();
     });
   }
@@ -2743,7 +2755,7 @@ function wireSearch(): void {
       }
       state.searchSitePresets = mergeSearchPresets(state.searchSitePresets, generated);
       persistSearchSitePresets();
-      setMessage(`已按站点标签生成 ${generated.length} 个常用分组`);
+      setToast(`已按站点标签生成 ${generated.length} 个常用分组`);
       paint();
     });
   // 全选/清空只作用于当前可见（过滤+排序后）的站点：带查找词时不该静默改到看不见的站
@@ -3417,7 +3429,7 @@ function wire(): void {
         const text = formatAppLogsText(filterAppLogs(state.appLogs, state.appLogFilter));
         if (!text) return;
         void navigator.clipboard?.writeText(text).then(
-          () => { setMessage('已复制运行日志到剪贴板'); paint(); },
+          () => { setToast('已复制运行日志到剪贴板'); paint(); },
           () => { setMessage('复制失败，请检查剪贴板权限'); paint(); },
         );
       });
@@ -3425,7 +3437,7 @@ function wire(): void {
       ?.addEventListener('click', () => {
         state.appLogs = [];
         void saveAppLogs([]);
-        setMessage('已清空运行日志');
+        setToast('已清空运行日志');
         paint();
       });
   }

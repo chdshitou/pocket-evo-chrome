@@ -88,6 +88,18 @@ describe('qBittorrent 推送', () => {
     expect(result.ok).toBe(false);
     expect(result.message).toContain('已存在');
   });
+
+  it('兼容群晖等 qBittorrent 5.x 登录/推种返回 HTTP 204 无响应体', async () => {
+    const http = vi.fn(async (url: string) => {
+      if (url.endsWith('/auth/login')) return res({ status: 204, text: '' });
+      if (url.endsWith('/app/version')) return res({ status: 200, text: 'v5.2.4' });
+      return res({ status: 204, text: '' });
+    });
+    const tested = await testConnection(qbit, http);
+    expect(tested).toEqual({ ok: true, message: 'qBittorrent v5.2.4' });
+    const pushed = await pushTorrent(qbit, { base64: TORRENT_B64 }, http);
+    expect(pushed).toEqual({ serverId: 'q1', ok: true, message: '已推送' });
+  });
 });
 
 describe('Transmission 推送', () => {

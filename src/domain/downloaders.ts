@@ -106,6 +106,10 @@ function pickPath(payloadPath?: string, serverPath?: string): string | undefined
   return payloadPath || serverPath || undefined;
 }
 
+function isQbittorrentLoginOk(login: HttpResponse): boolean {
+  return login.text.trim() === 'Ok.' || login.status === 204;
+}
+
 function qbittorrentLoginError(login: HttpResponse): string {
   const body = login.text.trim();
   if (login.status === 403) {
@@ -122,7 +126,7 @@ async function qbittorrentPush(server: DownloaderServer, payload: TorrentPayload
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ username: server.username ?? '', password: server.password ?? '' }).toString(),
   });
-  if (login.text.trim() !== 'Ok.') {
+  if (!isQbittorrentLoginOk(login)) {
     return { serverId: server.id, ok: false, message: qbittorrentLoginError(login) };
   }
   const form = new FormData();
@@ -131,10 +135,13 @@ async function qbittorrentPush(server: DownloaderServer, payload: TorrentPayload
   const savePath = pickPath(payload.savePath, server.defaultDirectory);
   if (labels.length) form.append('tags', labels.join(','));
   if (savePath) form.append('savepath', savePath);
-  if (payload.paused) form.append('paused', 'true');
+  if (payload.paused) {
+    form.append('paused', 'true');
+    form.append('stopped', 'true');
+  }
   const add = await http(`${base}/api/v2/torrents/add`, { method: 'POST', credentials: 'include', body: form });
   const body = add.text.trim();
-  if (body === 'Ok.') return { serverId: server.id, ok: true, message: '已推送' };
+  if (body === 'Ok.' || add.status === 204 || (add.ok && !body)) return { serverId: server.id, ok: true, message: '已推送' };
   if (body === 'Fails.') return { serverId: server.id, ok: false, message: '下载器拒绝（可能已存在）' };
   return { serverId: server.id, ok: false, message: body || `HTTP ${add.status}` };
 }
@@ -264,7 +271,7 @@ export async function testConnection(server: DownloaderServer, http: HttpExecuto
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ username: server.username ?? '', password: server.password ?? '' }).toString(),
       });
-      if (login.text.trim() !== 'Ok.') return { ok: false, message: qbittorrentLoginError(login) };
+      if (!isQbittorrentLoginOk(login)) return { ok: false, message: qbittorrentLoginError(login) };
       const version = await http(`${base}/api/v2/app/version`, { method: 'GET', credentials: 'include' });
       if (!version.ok) {
         return {
