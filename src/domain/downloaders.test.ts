@@ -7,6 +7,7 @@ import {
   parseServers,
   pushTorrent,
   pushTorrentToMany,
+  resolveFloatPushTarget,
   serializeServers,
   testConnection,
   type DownloaderServer,
@@ -264,5 +265,61 @@ describe('mergeServersById', () => {
     const merged = mergeServersById([qbit], [qbit]);
     expect(merged.added).toBe(0);
     expect(merged.servers).toHaveLength(1);
+  });
+});
+
+describe('resolveFloatPushTarget', () => {
+  it('无下载器时返回 no-server', () => {
+    expect(resolveFloatPushTarget([])).toEqual({ kind: 'no-server' });
+  });
+
+  it('单下载器且无多目录冲突时直接自动推送', () => {
+    expect(resolveFloatPushTarget([qbit])).toEqual({ kind: 'auto', server: qbit, directory: '' });
+    const oneDir = { ...qbit, directories: [{ name: '电影', path: '/movies' }] };
+    expect(resolveFloatPushTarget([oneDir])).toEqual({ kind: 'auto', server: oneDir, directory: '/movies' });
+  });
+
+  it('多下载器但设置了默认下载器时自动选中默认下载器', () => {
+    const defTrans = { ...trans, isDefault: true, defaultDirectory: '/tv' };
+    expect(resolveFloatPushTarget([qbit, defTrans])).toEqual({
+      kind: 'auto',
+      server: defTrans,
+      directory: '/tv',
+    });
+  });
+
+  it('多下载器且未设置默认下载器时要求手动选择', () => {
+    expect(resolveFloatPushTarget([qbit, trans])).toEqual({
+      kind: 'need-selection',
+      reason: 'multiple-servers',
+      serverId: qbit.id,
+      directory: '',
+    });
+  });
+
+  it('多目录且未设置默认目录时要求手动选择目录，设了默认目录则自动使用', () => {
+    const multiDirNoDefault: DownloaderServer = {
+      ...qbit,
+      directories: [
+        { name: '电影', path: '/movies' },
+        { name: '剧集', path: '/tv' },
+      ],
+    };
+    expect(resolveFloatPushTarget([multiDirNoDefault])).toEqual({
+      kind: 'need-selection',
+      reason: 'multiple-directories',
+      serverId: qbit.id,
+      directory: '',
+    });
+
+    const multiDirWithDefault: DownloaderServer = {
+      ...multiDirNoDefault,
+      defaultDirectory: '/movies',
+    };
+    expect(resolveFloatPushTarget([multiDirWithDefault])).toEqual({
+      kind: 'auto',
+      server: multiDirWithDefault,
+      directory: '/movies',
+    });
   });
 });

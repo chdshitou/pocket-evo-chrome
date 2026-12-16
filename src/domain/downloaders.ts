@@ -52,6 +52,39 @@ export function defaultDownloadDirectory(server: DownloaderServer): string | nul
   return directories.length > 1 ? null : directories[0]?.path ?? '';
 }
 
+export type FloatPushTarget =
+  | { kind: 'no-server' }
+  | { kind: 'auto'; server: DownloaderServer; directory: string }
+  | { kind: 'need-selection'; reason: 'multiple-servers' | 'multiple-directories'; serverId: string; directory: string };
+
+/**
+ * 解析悬浮窗一键推送的目标下载器与目录：
+ * - 1 个下载器或已设默认下载器 + 唯一/默认目录 → 直接自动推送
+ * - 多个下载器未设默认，或目标下载器有多个目录且未设默认 → 需要用户手动选择
+ */
+export function resolveFloatPushTarget(servers: DownloaderServer[]): FloatPushTarget {
+  if (servers.length === 0) return { kind: 'no-server' };
+  const server = defaultDownloader(servers);
+  if (!server) {
+    return {
+      kind: 'need-selection',
+      reason: 'multiple-servers',
+      serverId: servers[0]!.id,
+      directory: servers[0]!.defaultDirectory?.trim() ?? '',
+    };
+  }
+  const directory = defaultDownloadDirectory(server);
+  if (directory === null) {
+    return {
+      kind: 'need-selection',
+      reason: 'multiple-directories',
+      serverId: server.id,
+      directory: '',
+    };
+  }
+  return { kind: 'auto', server, directory };
+}
+
 export interface TorrentPayload {
   /** base64 编码的 .torrent 内容（不含 data: 前缀） */
   base64: string;

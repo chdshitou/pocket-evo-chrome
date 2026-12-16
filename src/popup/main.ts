@@ -28,6 +28,7 @@ const applyPopupAppearance = (theme: unknown, glass: unknown): void => {
   const selected = theme === 'light' || theme === 'dark' ? theme : 'system';
   const systemDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true;
   document.documentElement.dataset.theme = selected === 'system' ? (systemDark ? 'dark' : 'light') : selected;
+  try { localStorage.setItem('pocketEvo.theme', selected); } catch { /* ignore */ }
   document.documentElement.dataset.themeMode = selected;
   document.documentElement.dataset.glass = glass === false ? 'off' : 'on';
 };

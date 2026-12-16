@@ -219,5 +219,429 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       .catch((err) => sendResponse({ ok: false, error: String((err && err.message) || err) }));
     return true;
   }
+const APP_LOG_STORAGE_KEY = 'pocketEvo.logs';
+const APP_LOG_LIMIT = 200;
+
+function redactBgLog(raw: string): string {
+  return raw
+    .replace(/((?:password|passwd|secret|passkey|apikey|api_key|token|authkey)=)([^&\s;]+)/gi, '$1***')
+    .replace(/(Cookie:\s*)([^\r\n]+)/gi, '$1***')
+    .replace(/(Authorization:\s*Basic\s+)([^\r\n\s]+)/gi, '$1***');
+}
+
+async function appendBgLogs(entries: Array<{ level: 'info' | 'warn' | 'error'; message: string; detail?: string }>): Promise<void> {
+  if (entries.length === 0) return;
+  try {
+    const stored = await chrome.storage.local.get(APP_LOG_STORAGE_KEY);
+    const existing = Array.isArray(stored[APP_LOG_STORAGE_KEY]) ? stored[APP_LOG_STORAGE_KEY] : [];
+    const nextEntries = entries.map((entry, idx) => ({
+      id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+      at: Date.now(),
+      level: entry.level,
+      scope: 'downloader',
+      message: redactBgLog(entry.message),
+      ...(entry.detail ? { detail: redactBgLog(entry.detail) } : {}),
+    }));
+    const merged = [...nextEntries.reverse(), ...existing].slice(0, APP_LOG_LIMIT);
+    await chrome.storage.local.set({ [APP_LOG_STORAGE_KEY]: merged });
+  } catch {
+    /* ignore log write failure */
+  }
+}
+
+interface BgServer {
+  id: string;
+  kind: 'qbittorrent' | 'transmission' | 'aria2';
+  name: string;
+  url: string;
+  username?: string;
+  password?: string;
+  secret?: string;
+  category?: string;
+  defaultDirectory?: string;
+}
+
+interface BgHttpResponse {
+  status: number;
+  ok: boolean;
+  text: string;
+  getHeader: (name: string) => string | null;
+}
+
+function bgBytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function bgBase64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
+  const clean = base64.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+  const binary = atob(clean);
+  const bytes = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+async function bgNativeFetch(url: string, init: RequestInit, timeoutMs = 20000): Promise<BgHttpResponse | null> {
+  const browserApi = (globalThis as { browser?: { runtime?: { sendNativeMessage?: (id: string, msg: unknown) => Promise<unknown> } } }).browser;
+  if (typeof browserApi?.runtime?.sendNativeMessage !== 'function') return null;
+  const headers: Record<string, string> = {};
+  if (init.headers) {
+    new Headers(init.headers).forEach((v, k) => { headers[k] = v; });
+  }
+  let body: string | undefined;
+  let bodyBase64: string | undefined;
+  if (typeof init.body === 'string') {
+    body = init.body;
+  } else if (init.body != null) {
+    const encoded = new Response(init.body);
+    const ct = encoded.headers.get('content-type');
+    if (ct && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
+      headers['Content-Type'] = ct;
+    }
+    bodyBase64 = bgBytesToBase64(new Uint8Array(await encoded.arrayBuffer()));
+  }
+  const resp = await browserApi.runtime.sendNativeMessage('application.id', {
+    action: 'fetch-downloader',
+    url,
+    method: (init.method ?? 'GET').toUpperCase(),
+    headers,
+    body,
+    bodyBase64,
+    timeoutMs,
+  }) as { ok?: boolean; status?: number; text?: string; headers?: Record<string, string>; error?: string } | undefined;
+  if (!resp) return null;
+  if (resp.error && !resp.ok) throw new Error(resp.error);
+  const respHeaders = resp.headers ?? {};
+  return {
+    status: Number(resp.status ?? 0),
+    ok: Boolean(resp.ok),
+    text: String(resp.text ?? ''),
+    getHeader: (name: string) => respHeaders[name.toLowerCase()] ?? null,
+  };
+}
+
+function createBgDownloaderHttp(label: string, pendingLogs: Array<{ level: 'info' | 'warn' | 'error'; message: string; detail?: string }>) {
+  return async (url: string, init: RequestInit): Promise<BgHttpResponse> => {
+    const method = (init.method ?? 'GET').toUpperCase();
+    const startedAt = Date.now();
+    let channel = 'fetch';
+    try {
+      let res: BgHttpResponse | null = null;
+      try {
+        const nativeRes = await bgNativeFetch(url, init, 20000);
+        if (nativeRes) {
+          channel = 'safari-native';
+          res = nativeRes;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/invalid call to sendNativeMessage|not found|native messaging|not supported/i.test(msg)) {
+          throw err;
+        }
+      }
+      if (!res) {
+        await syncDownloaderDnrRules();
+        const response = await fetch(url, { ...init, signal: AbortSignal.timeout(20000) });
+        const text = await response.text();
+        res = {
+          status: response.status,
+          ok: response.ok,
+          text,
+          getHeader: (name: string) => response.headers.get(name),
+        };
+      }
+      const elapsed = Date.now() - startedAt;
+      const isTrHandshake = res.status === 409 && url.includes('/transmission/rpc');
+      const preview = res.text.trim().slice(0, 160);
+      pendingLogs.push({
+        level: res.ok || isTrHandshake ? 'info' : 'error',
+        message: `[${label}] ${method} ${url} -> HTTP ${res.status}${isTrHandshake ? ' (获取 Session-Id)' : ''} (${elapsed}ms, ${channel})`,
+        detail: preview && !isTrHandshake ? `响应: ${preview}` : undefined,
+      });
+      return res;
+    } catch (error) {
+      const elapsed = Date.now() - startedAt;
+      const errMsg = error instanceof Error ? error.message : String(error);
+      pendingLogs.push({
+        level: 'error',
+        message: `[${label}] ${method} ${url} 请求异常 (${elapsed}ms, ${channel})`,
+        detail: errMsg,
+      });
+      throw error;
+    }
+  };
+}
+
+async function bgPushOne(
+  server: BgServer,
+  item: { base64: string; filename: string },
+  directory: string,
+  http: (url: string, init: RequestInit) => Promise<BgHttpResponse>,
+): Promise<{ ok: boolean; message: string }> {
+  const base = server.url.trim().replace(/\/+$/, '');
+  const savePath = (directory || server.defaultDirectory || '').trim();
+  const labels = [...new Set((server.category ?? '').split(/[,，\n]+/).map((s) => s.trim()).filter(Boolean))];
+
+  if (server.kind === 'qbittorrent') {
+    const login = await http(`${base}/api/v2/auth/login`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ username: server.username ?? '', password: server.password ?? '' }).toString(),
+    });
+    const loginBody = login.text.trim();
+    if (!(login.ok && (loginBody === 'Ok.' || login.status === 204))) {
+      return {
+        ok: false,
+        message: login.status === 403
+          ? `登录失败（HTTP 403${loginBody ? `：${loginBody}` : ''}，可能是 qBittorrent CSRF/Origin/Host 校验或 IP 封禁）`
+          : `登录失败（HTTP ${login.status}${loginBody ? `：${loginBody}` : ''}）`,
+      };
+    }
+    const form = new FormData();
+    form.append('torrents', new Blob([bgBase64ToBytes(item.base64)], { type: 'application/x-bittorrent' }), item.filename || 'pocket-evo.torrent');
+    if (labels.length) form.append('tags', labels.join(','));
+    if (savePath) form.append('savepath', savePath);
+    const add = await http(`${base}/api/v2/torrents/add`, { method: 'POST', credentials: 'include', body: form });
+    const body = add.text.trim();
+    if (body === 'Ok.' || add.status === 204 || (add.ok && !body)) return { ok: true, message: '已推送' };
+    if (body === 'Fails.') return { ok: false, message: '下载器拒绝（可能已存在）' };
+    return { ok: false, message: body || `HTTP ${add.status}` };
+  }
+
+  if (server.kind === 'transmission') {
+    const args: Record<string, unknown> = { metainfo: item.base64 };
+    if (savePath) args['download-dir'] = savePath;
+    const sendRpc = async (sessionId: string | null): Promise<BgHttpResponse> => {
+      const headers = new Headers({ 'Content-Type': 'application/json' });
+      if (server.username || server.password) {
+        headers.set('Authorization', 'Basic ' + btoa(`${server.username ?? ''}:${server.password ?? ''}`));
+      }
+      if (sessionId) headers.set('X-Transmission-Session-Id', sessionId);
+      return http(`${base}/transmission/rpc`, {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({ method: 'torrent-add', arguments: args }),
+      });
+    };
+    let sessionId: string | null = null;
+    let res = await sendRpc(sessionId);
+    for (let attempt = 0; attempt < 2 && res.status === 409; attempt += 1) {
+      const nextId = res.getHeader('X-Transmission-Session-Id');
+      if (!nextId) break;
+      sessionId = nextId;
+      res = await sendRpc(sessionId);
+    }
+    if (!res.ok) return { ok: false, message: `HTTP ${res.status}` };
+    try {
+      const parsed = JSON.parse(res.text) as { result?: string; arguments?: { 'torrent-duplicate'?: unknown } };
+      if (parsed.result === 'success') {
+        if (parsed.arguments?.['torrent-duplicate']) return { ok: false, message: '可能已存在' };
+        return { ok: true, message: '已推送' };
+      }
+      return { ok: false, message: parsed.result ?? '推送失败' };
+    } catch {
+      return { ok: false, message: '响应解析失败' };
+    }
+  }
+
+  // aria2
+  const options: Record<string, string> = {};
+  if (savePath) options.dir = savePath;
+  const res = await http(`${base}/jsonrpc`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 'pocket-evo',
+      method: 'aria2.addTorrent',
+      params: [`token:${server.secret ?? ''}`, item.base64, [], options],
+    }),
+  });
+  if (!res.ok) return { ok: false, message: `HTTP ${res.status}` };
+  try {
+    const parsed = JSON.parse(res.text) as { error?: { message?: string } };
+    if (parsed.error) return { ok: false, message: parsed.error.message ?? 'RPC 错误' };
+    return { ok: true, message: labels.length ? '已推送；Aria2 不支持用户标签，未应用标签' : '已推送' };
+  } catch {
+    return { ok: false, message: '响应解析失败' };
+  }
+}
+
+async function handlePushTorrentsMessage(message: {
+  serverId?: string;
+  directory?: string;
+  host?: string;
+  items?: Array<{ base64?: string; filename?: string }>;
+}): Promise<{ ok: boolean; okCount: number; failCount: number; message: string }> {
+  const pendingLogs: Array<{ level: 'info' | 'warn' | 'error'; message: string; detail?: string }> = [];
+  try {
+    const stored = await chrome.storage.local.get(DOWNLOADER_STORAGE_KEY);
+    const raw = stored[DOWNLOADER_STORAGE_KEY];
+    let servers: BgServer[] = [];
+    if (typeof raw === 'string' && raw.trim()) {
+      try { servers = JSON.parse(raw) as BgServer[]; } catch { servers = []; }
+    } else if (Array.isArray(raw)) {
+      servers = raw as BgServer[];
+    }
+    const server = servers.find((s) => s.id === message.serverId);
+    if (!server) {
+      pendingLogs.push({ level: 'error', message: `[悬浮推送] 未找到目标下载器 (${message.serverId ?? 'unknown'})` });
+      await appendBgLogs(pendingLogs);
+      return { ok: false, okCount: 0, failCount: 1, message: '未找到目标下载器，请在扩展设置中检查配置' };
+    }
+    const items = Array.isArray(message.items)
+      ? message.items.filter((i): i is { base64: string; filename: string } => typeof i?.base64 === 'string' && i.base64.length > 0)
+      : [];
+    if (items.length === 0) {
+      return { ok: false, okCount: 0, failCount: 1, message: '没有可推送的种子数据' };
+    }
+    const directory = typeof message.directory === 'string' ? message.directory.trim() : '';
+    const host = typeof message.host === 'string' ? message.host : '站点';
+    const http = createBgDownloaderHttp(`悬浮推送:${server.name}`, pendingLogs);
+
+    let okCount = 0;
+    let firstError = '';
+    for (const item of items) {
+      try {
+        const res = await bgPushOne(server, { base64: item.base64, filename: item.filename || 'torrent.torrent' }, directory, http);
+        if (res.ok) {
+          okCount += 1;
+          if (items.length === 1) {
+            pendingLogs.push({
+              level: 'info',
+              message: `[悬浮推送:${server.name}] ${item.filename || 'torrent.torrent'} 推送成功`,
+              detail: `目录: ${directory || server.defaultDirectory || '默认目录'}`,
+            });
+          }
+        } else {
+          if (!firstError) firstError = res.message;
+          pendingLogs.push({
+            level: 'error',
+            message: `[悬浮推送:${server.name}] ${item.filename || 'torrent.torrent'} 推送失败`,
+            detail: res.message,
+          });
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (!firstError) firstError = errMsg;
+        pendingLogs.push({
+          level: 'error',
+          message: `[悬浮推送:${server.name}] ${item.filename || 'torrent.torrent'} 推送异常`,
+          detail: errMsg,
+        });
+      }
+    }
+    const failCount = items.length - okCount;
+    if (items.length > 1) {
+      pendingLogs.push({
+        level: failCount > 0 ? 'warn' : 'info',
+        message: `[悬浮批量推送:${server.name}] ${host} 共 ${items.length} 个种子：成功 ${okCount}，失败 ${failCount}`,
+      });
+    }
+    await appendBgLogs(pendingLogs);
+    const dirLabel = directory || server.defaultDirectory || '默认目录';
+    const summary = items.length === 1
+      ? (okCount === 1 ? `已推送到 ${server.name} · ${dirLabel}` : `推送失败：${firstError || '未知错误'}`)
+      : (failCount === 0
+          ? `批量推送完成：${okCount}/${items.length} 成功（${server.name} · ${dirLabel}）`
+          : `批量推送完成：${okCount}/${items.length} 成功，${failCount} 失败${firstError ? `（${firstError}）` : ''}`);
+    return { ok: failCount === 0, okCount, failCount, message: summary };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    pendingLogs.push({ level: 'error', message: '[悬浮推送] 后台处理异常', detail: errMsg });
+    await appendBgLogs(pendingLogs);
+    return { ok: false, okCount: 0, failCount: 1, message: `推送异常：${errMsg}` };
+  }
+}
+
+async function handleSpaGrabMessage(message: {
+  kind?: 'mteam' | 'sunnypt';
+  host?: string;
+  id?: string;
+}): Promise<{ ok: boolean; base64?: string; filename?: string; error?: string; rateLimited?: boolean }> {
+  const id = String(message.id ?? '').trim();
+  const host = String(message.host ?? '').trim().toLowerCase();
+  if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) return { ok: false, error: '无效的种子编号' };
+  try {
+    const stored = await chrome.storage.local.get('pocketEvo.sites');
+    const raw = stored['pocketEvo.sites'];
+    let sites: Array<{ address?: string; token?: string; cookie?: string }> = [];
+    if (typeof raw === 'string' && raw.trim()) {
+      try { sites = JSON.parse(raw); } catch { sites = []; }
+    } else if (Array.isArray(raw)) {
+      sites = raw;
+    }
+    const matched = sites.find((s) => {
+      try { return new URL(String(s.address ?? '')).hostname.toLowerCase() === host; } catch { return false; }
+    }) ?? sites.find((s) => String(s.address ?? '').toLowerCase().includes(message.kind === 'sunnypt' ? 'sunnypt' : 'm-team'));
+    const token = matched?.token?.trim() ?? '';
+    if (!token) {
+      return { ok: false, error: `${message.kind === 'sunnypt' ? 'SunnyPT' : 'M-Team'} 下载需要 API Key，请先在扩展站点管理中保存该站点的 Token / API Key` };
+    }
+
+    let dlUrl = '';
+    const fetchHeaders: Record<string, string> = {};
+    if (message.kind === 'sunnypt') {
+      dlUrl = `https://api.sunnypt.top/api/v1/mp/torrents/${id}/download`;
+      fetchHeaders['X-API-Key'] = token;
+    } else {
+      const apiOrigin = host.endsWith('.io') ? 'https://api.m-team.io' : 'https://api.m-team.cc';
+      const boundary = `PocketEvo${crypto.randomUUID().replace(/-/g, '')}`;
+      const genRes = await fetch(`${apiOrigin}/api/torrent/genDlToken`, {
+        method: 'POST',
+        credentials: 'omit',
+        headers: {
+          Accept: 'application/json',
+          'x-api-key': token,
+          Origin: `https://${host}`,
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        },
+        body: `--${boundary}\r\nContent-Disposition: form-data; name="id"\r\n\r\n${id}\r\n--${boundary}--\r\n`,
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!genRes.ok) {
+        return { ok: false, error: `MT 生成下载链接失败（HTTP ${genRes.status}）`, rateLimited: genRes.status === 429 || genRes.status === 503 };
+      }
+      const genJson = (await genRes.json()) as { message?: string; code?: unknown; data?: unknown };
+      if (genJson?.message !== 'SUCCESS' || typeof genJson.data !== 'string') {
+        return { ok: false, error: 'MT 下载接口未成功生成链接，请检查 API Key 权限' };
+      }
+      dlUrl = genJson.data;
+    }
+
+    const dlRes = await fetch(dlUrl, { credentials: 'omit', headers: fetchHeaders, signal: AbortSignal.timeout(20000) });
+    if (!dlRes.ok) {
+      return { ok: false, error: `HTTP ${dlRes.status}`, rateLimited: dlRes.status === 429 || dlRes.status === 503 };
+    }
+    const bytes = new Uint8Array(await dlRes.arrayBuffer());
+    if (bytes.length < 10 || bytes[0] !== 0x64) {
+      return { ok: false, error: '返回内容不是有效的 .torrent 文件', rateLimited: true };
+    }
+    return { ok: true, base64: bgBytesToBase64(bytes), filename: `${id}.torrent` };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+  if (message && message.type === 'pocket-evo-spa-grab') {
+    void handleSpaGrabMessage(message as { kind?: 'mteam' | 'sunnypt'; host?: string; id?: string }).then((res) => sendResponse(res));
+    return true;
+  }
+  if (message && message.type === 'pocket-evo-push-torrents') {
+    void handlePushTorrentsMessage(message as {
+      serverId?: string;
+      directory?: string;
+      host?: string;
+      items?: Array<{ base64?: string; filename?: string }>;
+    }).then((res) => sendResponse(res));
+    return true;
+  }
   return false;
 });

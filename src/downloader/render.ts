@@ -28,6 +28,8 @@ export interface DownloaderView {
   busy: 'idle' | 'detect' | 'push';
   pushDirectory: string;
   pending: { filename: string; host: string } | null;
+  pendingPrompt?: string | null;
+  pendingCount?: number;
   floatButton: boolean;
   results: PushResult[];
   message: string | null;
@@ -105,12 +107,17 @@ function dirPicker(view: DownloaderView): string {
   const dirs: DownloaderDirectory[] = [];
   const seen = new Set<string>();
   for (const server of selected) for (const dir of server.directories ?? []) {
-    if (!seen.has(dir.path)) { seen.add(dir.path); dirs.push(dir); }
+    const path = dir.path.trim();
+    if (path && !seen.has(path)) { seen.add(path); dirs.push({ name: dir.name.trim(), path }); }
   }
-  const hasDefault = selected.some((server) => server.defaultDirectory);
-  if (dirs.length === 0 && !hasDefault) return '';
-  const options = ['<option value="">默认目录</option>',
-    ...dirs.map((dir) => `<option value="${escapeHtml(dir.path)}" ${view.pushDirectory === dir.path ? 'selected' : ''}>${escapeHtml(dir.name)}</option>`),
+  const defaultDir = selected.find((server) => server.defaultDirectory?.trim())?.defaultDirectory?.trim() ?? '';
+  if (dirs.length === 0 && !defaultDir) return '';
+  const defaultLabel = defaultDir ? `默认目录 (${defaultDir})` : '默认目录';
+  const options = [`<option value="">${escapeHtml(defaultLabel)}</option>`,
+    ...dirs.map((dir) => {
+      const label = dir.name && dir.name !== dir.path ? `${dir.name} · ${dir.path}` : dir.path;
+      return `<option value="${escapeHtml(dir.path)}" ${view.pushDirectory === dir.path ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+    }),
   ].join('');
   return `<label class="dir-pick"><span>下载目录</span><select data-dir-pick>${options}</select></label>`;
 }
@@ -183,10 +190,48 @@ export function renderDownloader(view: DownloaderView): string {
   </div>`;
 }
 
-/** 设置页只管理下载器连接配置，不展示推送卡片。 */
+function floatPendingCard(view: DownloaderView): string {
+  if (!view.pending && view.results.length === 0) return '';
+  const results = view.results.length > 0
+    ? `<ul class="push-results">${view.results.map((result) => {
+        const server = view.servers.find((item) => item.id === result.serverId);
+        return `<li class="${result.ok ? 'ok' : 'fail'}">${result.ok ? icon('check') : icon('remove')}<span class="push-result-name">${escapeHtml(server?.name ?? result.serverId)}</span><span class="push-result-msg">${escapeHtml(result.message)}</span></li>`;
+      }).join('')}</ul>`
+    : '';
+  if (!view.pending) {
+    return `<section class="card push-card">
+      <div class="card-heading"><h2>下载到 Pocket Evo · 推送结果</h2>${icon('plug')}</div>
+      ${results}
+    </section>`;
+  }
+  const countText = view.pendingCount && view.pendingCount > 1
+    ? `${view.pendingCount} 个种子`
+    : view.pending.filename;
+  const serverBoxes = view.servers.length > 0
+    ? view.servers.map((server) => {
+        const on = view.selectedIds.includes(server.id);
+        return `<label class="server-pick${on ? ' on' : ''}"><input type="checkbox" data-toggle-server="${server.id}" ${on ? 'checked' : ''}><span class="server-pick-kind">${escapeHtml(DOWNLOADER_KIND_LABELS[server.kind])}</span><span>${escapeHtml(server.name)}</span></label>`;
+      }).join('')
+    : '<p class="empty-hint">尚未配置下载器，请先在下方添加。</p>';
+  const canPush = view.busy !== 'push' && view.selectedIds.length > 0;
+  return `<section class="card push-card">
+    <div class="card-heading"><h2>下载到 Pocket Evo</h2>${icon('plug')}</div>
+    <div class="pending-banner">${icon('check')}<div><strong>已抓取 ${escapeHtml(countText)}</strong><span>来自 ${escapeHtml(view.pending.host)}</span></div><button type="button" class="ghost" data-action="clear-pending">取消</button></div>
+    ${view.pendingPrompt ? `<p class="page-message" role="status">${escapeHtml(view.pendingPrompt)}</p>` : ''}
+    <div class="card-block">
+      <span class="card-block-title">目标下载器</span>
+      <div class="server-picks">${serverBoxes}</div>
+    </div>
+    ${dirPicker(view)}
+    <button type="button" class="primary block" data-action="confirm-float-push" ${canPush ? '' : 'disabled'}>${view.busy === 'push' ? '推送中…' : '确认下载'}${icon('arrow')}</button>
+    ${results}
+  </section>`;
+}
+
+/** 设置页只管理下载器连接配置，有悬浮窗待推送或推送结果时展示推送卡片。 */
 export function renderDownloaderSettings(view: DownloaderView): string {
   const message = view.message ? `<p class="page-message" role="status">${escapeHtml(view.message)}</p>` : '';
-  return `<div class="dl-shell">${message}${serversCard(view)}${view.form ? formCard(view.form) : ''}</div>`;
+  return `<div class="dl-shell">${message}${floatPendingCard(view)}${serversCard(view)}${view.form ? formCard(view.form) : ''}</div>`;
 }
 
 export function emptyForm(): ServerForm {

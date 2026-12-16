@@ -69,6 +69,7 @@ import {
   parseServers,
   pushTorrentToMany,
   pushTorrent,
+  resolveFloatPushTarget,
   serializeServers,
   DOWNLOADER_STORAGE_KEY,
   testConnection,
@@ -370,8 +371,18 @@ window.pocketCastPhotoFallback = async (img: HTMLImageElement): Promise<void> =>
 };
 
 const state: WindowState = createWindowState();
+interface PendingFloatItem {
+  base64: string;
+  filename: string;
+}
+interface PendingFloatTask {
+  mode: 'single' | 'batch';
+  items: PendingFloatItem[];
+  failedCount: number;
+  host: string;
+}
 /** 悬浮窗抓取到、等待推送的种子（内存态，storage 只做跨页传递） */
-let pendingPayload: { base64: string; filename: string } | null = null;
+let pendingFloatTask: PendingFloatTask | null = null;
 
 /* ---------- 渲染 ---------- */
 
@@ -413,6 +424,7 @@ function applyTheme(theme: ThemeId): void {
   const systemDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true;
   document.documentElement.dataset.theme = theme === 'system' ? (systemDark ? 'dark' : 'light') : theme;
   document.documentElement.dataset.themeMode = theme;
+  try { localStorage.setItem(THEME_KEY, theme); } catch { /* ignore */ }
 }
 
 /** 左侧菜单栏隐藏/显示：写 state 并持久化，立即重绘 */
@@ -768,10 +780,34 @@ async function boot(): Promise<void> {
     document.documentElement.dataset.glass = state.glassEnabled ? 'on' : 'off';
     applyGlassConfig(state.glassConfig);
     state.navHidden = stored[NAV_KEY] === true;
-    const pending = stored[PENDING_KEY] as { base64?: string; filename?: string; host?: string } | undefined;
-    if (pending?.base64) {
-      pendingPayload = { base64: pending.base64, filename: pending.filename ?? 'torrent.torrent' };
-      state.downloader.pending = { filename: pendingPayload.filename, host: pending.host ?? '站点' };
+    const pending = stored[PENDING_KEY] as {
+      mode?: 'single' | 'batch';
+      items?: Array<{ base64?: string; filename?: string }>;
+      base64?: string;
+      filename?: string;
+      failedCount?: number;
+      host?: string;
+    } | undefined;
+    const rawItems: PendingFloatItem[] = Array.isArray(pending?.items)
+      ? pending.items
+          .filter((item): item is { base64: string; filename?: string } => typeof item?.base64 === 'string' && item.base64.length > 0)
+          .map((item) => ({ base64: item.base64, filename: item.filename ?? 'torrent.torrent' }))
+      : (pending?.base64 ? [{ base64: pending.base64, filename: pending.filename ?? 'torrent.torrent' }] : []);
+    if (rawItems.length > 0) {
+      const host = pending?.host ?? '站点';
+      pendingFloatTask = {
+        mode: pending?.mode === 'batch' || rawItems.length > 1 ? 'batch' : 'single',
+        items: rawItems,
+        failedCount: typeof pending?.failedCount === 'number' ? pending.failedCount : 0,
+        host,
+      };
+      state.downloader.pending = {
+        filename: rawItems.length > 1 ? `${rawItems.length} 个种子` : rawItems[0]!.filename,
+        host,
+      };
+      state.downloader.pendingCount = rawItems.length;
+      state.section = 'settings';
+      state.settingsTab = 'downloader';
       await chrome.storage.local.remove(PENDING_KEY);
     }
     const cache = stored[SEARCH_CACHE_KEY] as { keyword?: string; hits?: SearchHit[]; errors?: Array<{ siteId: string; message: string }> } | undefined;
@@ -820,7 +856,8 @@ async function boot(): Promise<void> {
   state.ready = true;
   if (failures.length > 0) setMessage(`部分数据加载失败：${failures[0]}`);
   paint();
-  if (!pendingPayload && location.protocol !== 'pocketevo:') void detectLinks(false);
+  if (pendingFloatTask) void handlePendingFloatPush();
+  else if (location.protocol !== 'pocketevo:') void detectLinks(false);
   // 旧缓存中已经尝试过但缺第一季评分的整剧，重开时只补外部资料，不访问 PT 详情页。
   const missingCachedRating = groupDisplayHits(state.searchHits).some(group => group.series
     && group.hits.every(hit => hit.seriesInfoChecked)
@@ -2005,48 +2042,140 @@ async function detectLinks(explicit = true): Promise<void> {
   }
 }
 
+async function executePendingFloatPush(targets: DownloaderServer[], directory: string): Promise<void> {
+  const task = pendingFloatTask;
+  const view = state.downloader;
+  if (!task || targets.length === 0) return;
+  view.busy = 'push';
+  view.results = [];
+  view.message = `正在推送 ${task.items.length} 个种子…`;
+  paint();
+  const results: Array<{ serverId: string; ok: boolean; message: string }> = [];
+  try {
+    for (const server of targets) {
+      const dlHttp = createDownloaderHttp(`悬浮推送:${server.name}`);
+      for (const item of task.items) {
+        const result = await pushTorrent(
+          server,
+          { base64: item.base64, filename: item.filename, savePath: directory || undefined },
+          dlHttp,
+        );
+        results.push({
+          serverId: server.id,
+          ok: result.ok,
+          message: task.items.length > 1 ? `${item.filename}: ${result.message}` : result.message,
+        });
+        if (!result.ok) {
+          addAppLog('downloader', 'error', `[悬浮推送:${server.name}] ${item.filename} 推送失败`, result.message);
+        } else if (task.items.length === 1) {
+          addAppLog('downloader', 'info', `[悬浮推送:${server.name}] ${item.filename} 推送成功`, `目录: ${directory || '默认目录'}`);
+        }
+      }
+    }
+    const okCount = results.filter((item) => item.ok).length;
+    const failCount = results.length - okCount;
+    if (task.items.length > 1) {
+      addAppLog(
+        'downloader',
+        failCount > 0 ? 'warn' : 'info',
+        `[悬浮批量推送] ${task.host} 共 ${task.items.length} 个种子：成功 ${okCount}，失败 ${failCount}${task.failedCount > 0 ? `（抓取失败 ${task.failedCount}）` : ''}`,
+      );
+    }
+    pendingFloatTask = null;
+    view.pending = null;
+    view.pendingPrompt = null;
+    view.pendingCount = undefined;
+    view.results = results;
+    if (failCount === 0 && task.failedCount === 0) {
+      view.message = null;
+      const serverNames = targets.map((server) => server.name).join('、');
+      setToast(
+        task.items.length > 1
+          ? `批量推送完成：${okCount}/${task.items.length} 成功（${serverNames}）`
+          : `已推送「${task.items[0]!.filename}」到 ${serverNames} · ${directory || '默认目录'}`,
+      );
+    } else {
+      view.message = `推送完成：${okCount}/${results.length} 成功${failCount > 0 ? `，${failCount} 失败` : ''}${task.failedCount > 0 ? `（另有 ${task.failedCount} 个抓取失败）` : ''}`;
+      setMessage(view.message);
+    }
+  } catch (error) {
+    const errMsg = error instanceof Error ? error.message : '推送失败';
+    addAppLog('downloader', 'error', `[悬浮推送] ${task.host} 异常`, errMsg);
+    view.message = errMsg;
+    setMessage(errMsg);
+  } finally {
+    view.busy = 'idle';
+    paint();
+  }
+}
+
+async function handlePendingFloatPush(): Promise<void> {
+  const task = pendingFloatTask;
+  if (!task) return;
+  const view = state.downloader;
+  const target = resolveFloatPushTarget(view.servers);
+  if (target.kind === 'no-server') {
+    addAppLog('downloader', 'warn', `[悬浮推送:${task.host}] 尚未配置下载器，无法推送（${task.items.length} 个种子）`);
+    view.pendingPrompt = '尚未配置下载器，请先在下方添加下载器后再点击「确认下载」';
+    setMessage('请先添加下载器，再下载种子');
+    paint();
+    return;
+  }
+  if (target.kind === 'auto') {
+    view.selectedIds = [target.server.id];
+    view.pushDirectory = target.directory;
+    view.pendingPrompt = null;
+    await executePendingFloatPush([target.server], target.directory);
+    return;
+  }
+  view.selectedIds = [target.serverId];
+  view.pushDirectory = target.directory;
+  view.pendingPrompt = target.reason === 'multiple-servers'
+    ? '检测到多个下载器且未设置默认下载器，请手动选择下载器与目录后点击「确认下载」'
+    : '当前下载器有多个下载目录且未设置默认目录，请手动选择下载目录后点击「确认下载」';
+  paint();
+}
+
 async function pushSelected(): Promise<void> {
   const view = state.downloader;
-  if (!view.selectedLink && !pendingPayload) return;
+  if (!view.selectedLink && !pendingFloatTask) return;
+  if (pendingFloatTask) {
+    const targets = view.servers.filter((server) => view.selectedIds.includes(server.id));
+    await executePendingFloatPush(targets, view.pushDirectory);
+    return;
+  }
   view.busy = 'push';
   view.results = [];
   view.message = null;
   paint();
   try {
-    let base64: string;
-    let filename: string | undefined;
-    if (pendingPayload) {
-      base64 = pendingPayload.base64;
-      filename = pendingPayload.filename;
-    } else {
-      const tab = await getActiveTab();
-      if (!tab.tabId || !view.selectedLink) {
-        view.message = '无法访问当前标签页';
-        return;
-      }
-      const grabbed = await grabTorrentBase64(tab.tabId, view.selectedLink);
-      if (!grabbed.base64) {
-        view.message = grabbed.error ?? '抓取种子失败';
-        return;
-      }
-      base64 = grabbed.base64;
-      filename = grabbed.filename;
+    const tab = await getActiveTab();
+    if (!tab.tabId || !view.selectedLink) {
+      view.message = '无法访问当前标签页';
+      return;
+    }
+    const grabbed = await grabTorrentBase64(tab.tabId, view.selectedLink);
+    if (!grabbed.base64) {
+      view.message = grabbed.error ?? '抓取种子失败';
+      addAppLog('downloader', 'error', `[弹窗推送] 抓取种子失败`, view.message);
+      return;
     }
     const targets = view.servers.filter((server) => view.selectedIds.includes(server.id));
     const dlHttp = createDownloaderHttp('弹窗推送');
     view.results = await pushTorrentToMany(targets, {
-      base64,
-      filename,
+      base64: grabbed.base64,
+      filename: grabbed.filename,
       savePath: view.pushDirectory || undefined,
     }, dlHttp);
+    for (const result of view.results) {
+      const serverName = targets.find((server) => server.id === result.serverId)?.name ?? result.serverId;
+      addAppLog('downloader', result.ok ? 'info' : 'error', `[弹窗推送:${serverName}] ${grabbed.filename ?? 'torrent'} ${result.ok ? '成功' : '失败'}`, result.message);
+    }
     const okCount = view.results.filter((result) => result.ok).length;
     view.message = `推送完成：${okCount}/${view.results.length} 成功`;
-    if (pendingPayload) {
-      pendingPayload = null;
-      view.pending = null;
-    }
   } catch (error) {
     view.message = error instanceof Error ? error.message : '推送失败';
+    addAppLog('downloader', 'error', `[弹窗推送] 异常`, view.message);
   } finally {
     view.busy = 'idle';
     paint();
@@ -3251,11 +3380,23 @@ function wireDownloader(): void {
     ?.addEventListener('click', () => { void detectLinks(); });
   root.querySelector<HTMLElement>('[data-action="push"]')
     ?.addEventListener('click', () => { void pushSelected(); });
+  root.querySelector<HTMLElement>('[data-action="confirm-float-push"]')
+    ?.addEventListener('click', () => {
+      const targets = view.servers.filter((server) => view.selectedIds.includes(server.id));
+      if (targets.length === 0) {
+        setMessage('请至少选择一个目标下载器');
+        paint();
+        return;
+      }
+      void executePendingFloatPush(targets, view.pushDirectory);
+    });
   root.querySelector<HTMLElement>('[data-action="clear-pending"]')
     ?.addEventListener('click', () => {
-      pendingPayload = null;
+      pendingFloatTask = null;
       view.pending = null;
-      void detectLinks();
+      view.pendingPrompt = null;
+      view.pendingCount = undefined;
+      paint();
     });
   const floatBox = root.querySelector<HTMLInputElement>('[data-toggle-float]');
   floatBox?.addEventListener('change', () => {
@@ -3294,6 +3435,10 @@ function wireDownloader(): void {
       view.selectedIds = box.checked
         ? [...new Set([...view.selectedIds, id])]
         : view.selectedIds.filter((selected) => selected !== id);
+      if (view.pending && view.selectedIds.length === 1) {
+        const picked = view.servers.find((server) => server.id === view.selectedIds[0]);
+        if (picked) view.pushDirectory = defaultDownloadDirectory(picked) ?? '';
+      }
       paint();
     });
   }

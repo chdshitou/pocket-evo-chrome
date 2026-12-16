@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { emptyForm, renderDownloader, type DownloaderView } from './render';
+import { emptyForm, renderDownloader, renderDownloaderSettings, type DownloaderView } from './render';
 import type { DownloaderServer } from '../domain/downloaders';
 
 const qbit: DownloaderServer = { id: 'q1', kind: 'qbittorrent', name: '家里 QB', url: 'http://127.0.0.1:8080', username: 'admin', password: 'x' };
@@ -117,5 +117,43 @@ describe('renderDownloader', () => {
   it('emptyForm 默认 qBittorrent', () => {
     expect(emptyForm().kind).toBe('qbittorrent');
     expect(emptyForm().id).toBeNull();
+  });
+
+  it('renderDownloaderSettings 在有悬浮待推送任务时显示下载器与目录选择卡片', () => {
+    document.body.innerHTML = '<main id="d"></main>';
+    const root = document.querySelector('#d') as HTMLElement;
+    root.innerHTML = renderDownloaderSettings(view({
+      pending: { filename: 'movie.torrent', host: 'pt.example' },
+      pendingCount: 3,
+      pendingPrompt: '检测到多个下载器且未设置默认下载器',
+    }));
+    expect(root.querySelector('[data-action="confirm-float-push"]')?.textContent).toContain('确认下载');
+    expect(root.textContent).toContain('3 个种子');
+    expect(root.textContent).toContain('检测到多个下载器且未设置默认下载器');
+
+    root.innerHTML = renderDownloaderSettings(view({ pending: null, results: [] }));
+    expect(root.querySelector('[data-action="confirm-float-push"]')).toBeNull();
+  });
+
+  it('下载目录选择器同时显示目录名称与具体路径', () => {
+    document.body.innerHTML = '<main id="d"></main>';
+    const root = document.querySelector('#d') as HTMLElement;
+    const withDirs: DownloaderServer = {
+      ...qbit,
+      defaultDirectory: '/downloads/default',
+      directories: [
+        { name: '电影', path: '/volume1/movies' },
+        { name: '剧集', path: '/volume1/tv' },
+      ],
+    };
+    root.innerHTML = renderDownloaderSettings(view({
+      servers: [withDirs],
+      selectedIds: ['q1'],
+      pending: { filename: 'movie.torrent', host: 'pt.example' },
+    }));
+    const text = root.querySelector('[data-dir-pick]')?.textContent ?? '';
+    expect(text).toContain('默认目录 (/downloads/default)');
+    expect(text).toContain('电影 · /volume1/movies');
+    expect(text).toContain('剧集 · /volume1/tv');
   });
 });
