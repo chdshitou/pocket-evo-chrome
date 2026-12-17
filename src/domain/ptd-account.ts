@@ -52,11 +52,19 @@ export function ptdAccountSelf(kind: PtdAccountSite, html: string): { userId: st
   } else {
     // KG 的自链接没有容器，靠 title 识别；jsdom 不认 :last，取集合最后一个
     const all = Array.from(doc.querySelectorAll("a[title='click to see your details page']"));
-    anchor = all[all.length - 1] ?? null;
+    anchor = all[all.length - 1]
+      ?? doc.querySelector('#statusbar a[href*="userdetails.php?id="], .statusbar a[href*="userdetails.php?id="], header a[href*="userdetails.php?id="], nobr a[href*="userdetails.php?id="]')
+      ?? (doc.querySelector('a[href*="logout.php"]') ? doc.querySelector('a[href*="userdetails.php?id="]') : null);
   }
   const href = anchor?.getAttribute('href') ?? '';
-  const userId = href.match(/[?&]id=(\d+)/)?.[1] ?? href.match(/\/users\/(\d+)(?:[/?#]|$)/)?.[1];
-  return userId ? { userId, username: (anchor?.textContent ?? '').trim() } : null;
+  let userId = href.match(/[?&]id=(\d+)/)?.[1] ?? href.match(/\/users\/(\d+)(?:[/?#]|$)/)?.[1];
+  let username = (anchor?.textContent ?? '').trim();
+  if (!userId && kind === 'karagarga') {
+    const rawMatch = html.match(/title=['"]click to see your details page['"][^>]*href=['"]?[^'">\s]*[?&]id=(\d+)/i)
+      ?? html.match(/Hi\s+<a[^>]*href=['"]?[^'">\s]*userdetails\.php\?id=(\d+)/i);
+    if (rawMatch?.[1]) userId = rawMatch[1];
+  }
+  return userId ? { userId, username } : null;
 }
 
 const SIZE = '(\\d[\\d.,]*\\s*[ZEPTGMK]?i?B)\\b';

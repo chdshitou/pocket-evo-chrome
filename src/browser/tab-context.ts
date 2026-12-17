@@ -19,9 +19,9 @@ export interface SiteTab {
 }
 
 /**
- * 列出当前窗口里可读取的 http(s) 标签页（排除扩展自身页面），且只保留
- * 命中 PT-depiler 站点目录、或插件已按站适配（读取档案）的标签页——
- * 「读取站点」服务从 ptd 移植归来的 PT 站，以及 inTheShadow 这类目录外已适配站。
+ * 列出当前窗口里可读取的 http(s) 标签页（排除扩展自身页面）。
+ * 命中 PT-depiler 站点目录或读取档案的标签页排在前面，其余标签页保留在后，
+ * 方便用户直接读取清单外站点（如 BlueBird 等）。
  */
 export async function listSiteTabs(): Promise<SiteTab[]> {
   const tabs = await chrome.tabs.query({});
@@ -33,5 +33,9 @@ export async function listSiteTabs(): Promise<SiteTab[]> {
       try { host = new URL(tab.url!).host; } catch { /* keep raw */ }
       return { tabId: tab.id!, url: tab.url!, title: tab.title ?? host, host };
     })
-    .filter((tab) => isPtdSiteHost(tab.host) || isReadProfileHost(tab.host));
+    .sort((a, b) => {
+      const aKnown = isPtdSiteHost(a.host) || isReadProfileHost(a.host) ? 0 : 1;
+      const bKnown = isPtdSiteHost(b.host) || isReadProfileHost(b.host) ? 0 : 1;
+      return aKnown - bKnown;
+    });
 }

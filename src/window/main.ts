@@ -57,6 +57,7 @@ import { candidateToSite, matchCandidates } from '../domain/site-import';
 import { parseBookmarkHtml } from '../domain/bookmark-import';
 import { candidateFromRecord, probeSite } from '../domain/site-probe';
 import { PTD_SITE_RECORDS } from '../domain/pt-depiler-data';
+import type { PtdSiteRecord } from '../domain/pt-depiler';
 import { visitedHostsToEntries } from '../domain/visit-track';
 import { EMPTY_FILTERS } from '../domain/search-filter';
 import {
@@ -293,6 +294,7 @@ const SEARCH_PERF_KEY = 'pocketEvo.searchPerf';
 const READ_SORT_KEY = 'pocketEvo.readSort';
 /** 搜索站点选择器的排序偏好（字段 + 方向），重开窗口保持用户选的顺序 */
 const SEARCH_SITE_SORT_KEY = 'pocketEvo.searchSiteSort';
+const CUSTOM_CATALOG_KEY = 'pocketEvo.customCatalog';
 /** 合法排序字段：存储里的脏值（旧版本/手改）回落默认导入顺序 */
 const SEARCH_SITE_SORT_KEYS: SiteSortKey[] = ['default', 'name', 'address', 'type', 'status', 'created'];
 /** 一键读取列表只支持 名称 / 导入时间 两种排序，持久化脏值回落默认 */
@@ -771,7 +773,10 @@ async function boot(): Promise<void> {
   try {
     // 清理旧版「content script + 持久化标志」方案的残留标志，避免缓存的旧 visit.js 继续据此到处注入返回按钮
     void chrome.storage.local.remove('pocketEvo.returnHint').catch(() => undefined);
-    const stored = await chrome.storage.local.get([FLOAT_KEY, PENDING_KEY, SEARCH_CACHE_KEY, SEARCH_HISTORY_KEY, THEME_KEY, GLASS_KEY, GLASS_CONFIG_KEY, NAV_KEY, SEARCH_SITE_SORT_KEY, SEARCH_SITE_IDS_KEY, SEARCH_SITE_PRESETS_KEY, SEARCH_PERF_KEY, READ_SORT_KEY]);
+    const stored = await chrome.storage.local.get([FLOAT_KEY, PENDING_KEY, SEARCH_CACHE_KEY, SEARCH_HISTORY_KEY, THEME_KEY, GLASS_KEY, GLASS_CONFIG_KEY, NAV_KEY, SEARCH_SITE_SORT_KEY, SEARCH_SITE_IDS_KEY, SEARCH_SITE_PRESETS_KEY, SEARCH_PERF_KEY, READ_SORT_KEY, CUSTOM_CATALOG_KEY]);
+    if (Array.isArray(stored[CUSTOM_CATALOG_KEY])) {
+      state.customCatalogSites = (stored[CUSTOM_CATALOG_KEY] as PtdSiteRecord[]).filter((r) => r && r.id && r.name && Array.isArray(r.hosts));
+    }
     state.downloader.floatButton = stored[FLOAT_KEY] !== false;
     state.theme = stored[THEME_KEY] === 'light' || stored[THEME_KEY] === 'dark' ? stored[THEME_KEY] : 'system';
     applyTheme(state.theme);
@@ -964,12 +969,24 @@ async function readOne(id: string): Promise<void> {
     const verdict = readVerdict(site.stats);
     state.read.results[id] = verdict;
     site.lastRead = { ok: verdict.ok, message: verdict.message, at: Date.now() };
+    addAppLog(
+      'site',
+      verdict.ok ? 'debug' : 'error',
+      `[${site.name}] 站点读取${verdict.ok ? '成功' : '失败'} (${Date.now() - startedAt}ms)`,
+      `${site.address} · 架构=${site.architecture} · ${verdict.message}`,
+    );
     persistSites();
   } catch (error) {
     recordSiteLatency(site.id, Date.now() - startedAt);
     const message = error instanceof Error ? error.message : '读取失败';
     state.read.results[id] = { ok: false, message };
     site.lastRead = { ok: false, message, at: Date.now() };
+    addAppLog(
+      'site',
+      'error',
+      `[${site.name}] 站点读取异常 (${Date.now() - startedAt}ms)`,
+      `${site.address} · 架构=${site.architecture} · ${message}`,
+    );
     persistSites();
   } finally {
     state.read.busy = false;
@@ -1685,11 +1702,19 @@ function importedHostSet(): Set<string> {
   return new Set(state.sites.map((site) => siteIdentity(site.address)));
 }
 
+function allCatalogRecords(): typeof PTD_SITE_RECORDS {
+  return [...state.customCatalogSites, ...PTD_SITE_RECORDS];
+}
+
+function persistCustomCatalog(): void {
+  void chrome.storage.local.set({ [CUSTOM_CATALOG_KEY]: state.customCatalogSites }).catch(() => undefined);
+}
+
 async function runProbe(): Promise<void> {
   if (state.probeBusy) return;
   const picked = new Set(state.probePicked);
   const importedHosts = importedHostSet();
-  const records = PTD_SITE_RECORDS.filter((record) => !record.dead
+  const records = allCatalogRecords().filter((record) => !record.dead
     && picked.has(record.id)
     && !record.hosts.some((host) => importedHosts.has(siteIdentity(host)))
     && !importedHosts.has(siteIdentity(record.id)));
@@ -1702,6 +1727,7 @@ async function runProbe(): Promise<void> {
   state.probeResults = {};
   setMessage(null);
   paint();
+  let done = 0;
   const queue = [...records];
   const worker = async (): Promise<void> => {
     for (;;) {
@@ -1720,7 +1746,10 @@ async function runProbe(): Promise<void> {
       } else {
         state.probeResults[record.id] = { ok: false, message: verdict.reason };
       }
-      paint();
+      done += 1;
+      for (const btn of root.querySelectorAll<HTMLButtonElement>('[data-action="run-probe"]')) {
+        btn.textContent = `探测中 ${done}/${records.length}…`;
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, records.length) }, worker));
@@ -1734,7 +1763,7 @@ async function runProbe(): Promise<void> {
 function probeSelectAll(): void {
   const importedHosts = importedHostSet();
   const query = state.probeQuery.trim().toLowerCase();
-  state.probePicked = PTD_SITE_RECORDS
+  state.probePicked = allCatalogRecords()
     .filter((record) => !record.dead
       && !record.hosts.some((host) => importedHosts.has(siteIdentity(host)))
       && !importedHosts.has(siteIdentity(record.id)))
@@ -1771,12 +1800,16 @@ async function readSiteTargets(targets: StoredSite[], doneMessage: string): Prom
   const readHttp = createSiteHttp(READ_REQ_TIMEOUT_MS);
   const queue = prioritizeFastSites([...targets]);
   let sincePersist = 0;
+  const updateReadProgress = (): void => {
+    for (const btn of root.querySelectorAll<HTMLButtonElement>('[data-action="read-enabled-all"]')) {
+      btn.textContent = `读取中 ${state.read.done}/${state.read.total}`;
+    }
+  };
   const worker = async (): Promise<void> => {
     for (;;) {
       const site = queue.shift();
       if (!site) return;
       state.read.current = site.id;
-      scheduleReadPaint();
       const startedAt = Date.now();
       try {
         site.stats = await withHardTimeout(fetchSiteStats(site, readHttp), READ_SITE_HARD_TIMEOUT_MS);
@@ -1796,7 +1829,7 @@ async function readSiteTargets(targets: StoredSite[], doneMessage: string): Prom
         sincePersist = 0;
         persistSites();
       }
-      scheduleReadPaint();
+      updateReadProgress();
     }
   };
   await Promise.all(Array.from({ length: Math.min(READ_CONCURRENCY, targets.length) }, worker));
@@ -2874,6 +2907,152 @@ function wireSearch(): void {
       paint();
     });
   }
+  const reorderPresets = (fromId: string, toId: string): void => {
+    if (!fromId || !toId || fromId === toId) return;
+    const list = [...state.searchSitePresets];
+    const fromIdx = list.findIndex((p) => p.id === fromId);
+    const toIdx = list.findIndex((p) => p.id === toId);
+    if (fromIdx < 0 || toIdx < 0) return;
+    const [moved] = list.splice(fromIdx, 1);
+    if (!moved) return;
+    list.splice(toIdx, 0, moved);
+    state.searchSitePresets = list;
+    persistSearchSitePresets();
+    paint();
+  };
+  const openPresetActionSheet = (presetId: string): void => {
+    const preset = state.searchSitePresets.find((item) => item.id === presetId);
+    if (!preset) return;
+    document.querySelector('.preset-sheet-backdrop')?.remove();
+    const backdrop = document.createElement('div');
+    backdrop.className = 'preset-sheet-backdrop';
+    backdrop.innerHTML = `<div class="preset-sheet" role="dialog" aria-label="分组操作">
+      <div class="preset-sheet-title">分组「${preset.name.replace(/[<>&"]/g, '')}」</div>
+      <button type="button" class="ghost" data-sheet-act="rename">重命名</button>
+      <button type="button" class="ghost" style="color:var(--danger,#e5484d);" data-sheet-act="delete">删除分组</button>
+      <button type="button" class="primary" data-sheet-act="cancel">取消</button>
+    </div>`;
+    const close = () => backdrop.remove();
+    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
+    backdrop.querySelector('[data-sheet-act="cancel"]')?.addEventListener('click', close);
+    backdrop.querySelector('[data-sheet-act="rename"]')?.addEventListener('click', () => {
+      close();
+      state.searchPresetEditing = { mode: 'rename', presetId: preset.id, name: preset.name };
+      paint();
+      const input = root.querySelector<HTMLInputElement>('[data-preset-name-input]');
+      input?.focus();
+      input?.select();
+    });
+    backdrop.querySelector('[data-sheet-act="delete"]')?.addEventListener('click', () => {
+      close();
+      state.searchSitePresets = state.searchSitePresets.filter((item) => item.id !== presetId);
+      if (state.lastAppliedPresetId === presetId) state.lastAppliedPresetId = null;
+      persistSearchSitePresets();
+      setToast(`已删除分组「${preset.name}」`);
+      paint();
+    });
+    document.body.appendChild(backdrop);
+  };
+  let draggingPresetId: string | null = null;
+  let suppressNextPresetClick = false;
+  for (const wrap of root.querySelectorAll<HTMLElement>('[data-preset-wrap]')) {
+    const wrapId = wrap.dataset.presetWrap ?? '';
+    wrap.addEventListener('dragstart', (event) => {
+      draggingPresetId = wrapId;
+      wrap.classList.add('dragging');
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', wrapId);
+      }
+    });
+    wrap.addEventListener('dragover', (event) => {
+      if (!draggingPresetId || draggingPresetId === wrapId) return;
+      event.preventDefault();
+      wrap.classList.add('drag-over');
+    });
+    wrap.addEventListener('dragleave', () => { wrap.classList.remove('drag-over'); });
+    wrap.addEventListener('drop', (event) => {
+      event.preventDefault();
+      wrap.classList.remove('drag-over');
+      const fromId = draggingPresetId || event.dataTransfer?.getData('text/plain') || '';
+      draggingPresetId = null;
+      reorderPresets(fromId, wrapId);
+    });
+    wrap.addEventListener('dragend', () => {
+      draggingPresetId = null;
+      for (const el of root.querySelectorAll<HTMLElement>('[data-preset-wrap]')) {
+        el.classList.remove('dragging', 'drag-over');
+      }
+    });
+    let pressTimer: number | null = null;
+    let startX = 0;
+    let startY = 0;
+    let longPressed = false;
+    let touchMoved = false;
+    let touchTargetId = '';
+    wrap.addEventListener('touchstart', (event) => {
+      if (event.touches.length !== 1) return;
+      const t = event.touches[0]!;
+      startX = t.clientX;
+      startY = t.clientY;
+      longPressed = false;
+      touchMoved = false;
+      touchTargetId = '';
+      pressTimer = window.setTimeout(() => {
+        longPressed = true;
+        wrap.classList.add('dragging');
+      }, 320);
+    }, { passive: true });
+    wrap.addEventListener('touchmove', (event) => {
+      const t = event.touches[0];
+      if (!t) return;
+      const dx = Math.abs(t.clientX - startX);
+      const dy = Math.abs(t.clientY - startY);
+      if (!longPressed) {
+        if (dx > 8 || dy > 8) {
+          if (pressTimer !== null) { clearTimeout(pressTimer); pressTimer = null; }
+        }
+        return;
+      }
+      event.preventDefault();
+      touchMoved = true;
+      const hit = document.elementFromPoint(t.clientX, t.clientY)?.closest<HTMLElement>('[data-preset-wrap]');
+      for (const el of root.querySelectorAll<HTMLElement>('[data-preset-wrap]')) {
+        if (el !== wrap) el.classList.remove('drag-over');
+      }
+      if (hit && hit.dataset.presetWrap && hit.dataset.presetWrap !== wrapId) {
+        hit.classList.add('drag-over');
+        touchTargetId = hit.dataset.presetWrap;
+      }
+    }, { passive: false });
+    const endTouch = () => {
+      if (pressTimer !== null) { clearTimeout(pressTimer); pressTimer = null; }
+      wrap.classList.remove('dragging');
+      for (const el of root.querySelectorAll<HTMLElement>('[data-preset-wrap]')) {
+        el.classList.remove('drag-over');
+      }
+      if (longPressed) {
+        suppressNextPresetClick = true;
+        window.setTimeout(() => { suppressNextPresetClick = false; }, 350);
+        if (touchMoved && touchTargetId) {
+          reorderPresets(wrapId, touchTargetId);
+        } else if (!touchMoved) {
+          openPresetActionSheet(wrapId);
+        }
+      }
+      longPressed = false;
+      touchMoved = false;
+      touchTargetId = '';
+    };
+    wrap.addEventListener('touchend', endTouch);
+    wrap.addEventListener('touchcancel', endTouch);
+    wrap.addEventListener('click', (event) => {
+      if (suppressNextPresetClick) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    }, true);
+  }
   root.querySelector<HTMLElement>('[data-action="auto-generate-presets"]')
     ?.addEventListener('click', () => {
       const generated = generatePresetsFromTags(state.sites);
@@ -3094,7 +3273,49 @@ function wireImport(): void {
       setImportMethod((button.dataset.importMethod as ImportMethod | undefined) ?? 'probe');
     });
   }
-  // 全站探测
+  // 全站探测 & 清单维护
+  for (const btn of root.querySelectorAll<HTMLElement>('[data-action="toggle-custom-catalog"]')) {
+    btn.addEventListener('click', () => { state.customCatalogOpen = !state.customCatalogOpen; paint(); });
+  }
+  root.querySelector<HTMLElement>('[data-action="save-custom-catalog"]')
+    ?.addEventListener('click', () => {
+      const name = root.querySelector<HTMLInputElement>('[data-custom-catalog-name]')?.value.trim() ?? '';
+      const rawHost = root.querySelector<HTMLInputElement>('[data-custom-catalog-host]')?.value.trim() ?? '';
+      const schema = root.querySelector<HTMLSelectElement>('[data-custom-catalog-schema]')?.value ?? 'NexusPHP';
+      const rawTags = root.querySelector<HTMLInputElement>('[data-custom-catalog-tags]')?.value.trim() ?? '';
+      const host = rawHost.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase();
+      if (!name || !host) {
+        setMessage('请填写站点名称和域名');
+        paint();
+        return;
+      }
+      const id = `custom-${host.replace(/[^a-z0-9]/g, '-')}`;
+      if (allCatalogRecords().some((r) => r.id === id || r.hosts.some((h) => h.toLowerCase() === host))) {
+        setMessage(`域名 ${host} 已在站点清单中`);
+        paint();
+        return;
+      }
+      const buckets = rawTags ? rawTags.split(/[,|，]/).map((s) => s.trim()).filter(Boolean) : [];
+      state.customCatalogSites = [
+        { id, name, aka: [], hosts: [host], buckets, schema, dead: false, categories: [], categoryKey: 'cat', searchPath: '/torrents.php' },
+        ...state.customCatalogSites,
+      ];
+      state.probePicked = [...new Set([id, ...state.probePicked])];
+      state.customCatalogOpen = false;
+      persistCustomCatalog();
+      setToast(`已将「${name}」加入探测清单并勾选`);
+      paint();
+    });
+  for (const btn of root.querySelectorAll<HTMLElement>('[data-remove-custom-catalog]')) {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.removeCustomCatalog ?? '';
+      state.customCatalogSites = state.customCatalogSites.filter((r) => r.id !== id);
+      state.probePicked = state.probePicked.filter((p) => p !== id);
+      persistCustomCatalog();
+      setToast('已从自定义清单移除');
+      paint();
+    });
+  }
   const probeQuery = root.querySelector<HTMLInputElement>('[data-probe-query]');
   probeQuery?.addEventListener('input', () => { state.probeQuery = probeQuery.value; paint(); });
   root.querySelector<HTMLElement>('[data-action="probe-select-all"]')

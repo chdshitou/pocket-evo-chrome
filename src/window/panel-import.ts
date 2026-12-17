@@ -55,7 +55,7 @@ function candidateArea(state: WindowState, emptyHint: string): string {
 
 /* ---------- 全站探测 ---------- */
 
-function probeRow(state: WindowState, record: PtdSiteRecord, importedHosts: Set<string>): string {
+function probeRow(state: WindowState, record: PtdSiteRecord, importedHosts: Set<string>, isCustom: boolean): string {
   const picked = state.probePicked.includes(record.id);
   const imported = importedHosts.has(normalize(record.hosts[0] ?? record.id));
   const result = state.probeResults[record.id];
@@ -71,7 +71,9 @@ function probeRow(state: WindowState, record: PtdSiteRecord, importedHosts: Set<
       <div class="cand-title">
         <strong>${escapeHtml(record.name)}</strong>
         <span class="badge soft">${escapeHtml(record.schema || '未知架构')}</span>
+        ${isCustom ? '<span class="chip soft">自定义</span>' : ''}
         ${status}
+        ${isCustom ? `<button type="button" class="ghost sm" data-remove-custom-catalog="${attr(record.id)}" title="从自定义清单移除">移除</button>` : ''}
       </div>
       <span class="cand-host">${escapeHtml(record.hosts.join(' / '))}</span>
       ${record.aka.length > 0 ? `<span class="cand-aka">别名：${escapeHtml(record.aka.join(' / '))}</span>` : ''}
@@ -80,10 +82,37 @@ function probeRow(state: WindowState, record: PtdSiteRecord, importedHosts: Set<
   </li>`;
 }
 
+function customCatalogForm(state: WindowState): string {
+  if (!state.customCatalogOpen) return '';
+  return `<div class="card-block">
+    <div class="card-block-head">
+      <span class="card-block-title">添加站点</span>
+      <button type="button" class="ghost" data-action="toggle-custom-catalog">收起</button>
+    </div>
+    <div class="form-grid">
+      <label class="field"><span>名称</span><input type="text" data-custom-catalog-name placeholder="如 BlueBird"></label>
+      <label class="field"><span>域名</span><input type="text" data-custom-catalog-host placeholder="bluebird-hd.org" spellcheck="false"></label>
+      <label class="field"><span>架构</span><select data-custom-catalog-schema>
+        <option value="NexusPHP">NexusPHP / TBDev</option>
+        <option value="Gazelle">Gazelle</option>
+        <option value="UNIT3D">UNIT3D</option>
+        <option value="BtiTracker">BtiTracker / xbtit</option>
+      </select></label>
+      <label class="field"><span>标签（逗号分隔）</span><input type="text" data-custom-catalog-tags placeholder="电影,剧集"></label>
+    </div>
+    <div class="toolbar-actions" style="justify-content:flex-end;margin-top:10px;">
+      <button type="button" class="ghost" data-action="toggle-custom-catalog">取消</button>
+      <button type="button" class="primary" data-action="save-custom-catalog">保存</button>
+    </div>
+  </div>`;
+}
+
 function probeArea(state: WindowState): string {
   const importedHosts = new Set(state.sites.map((site) => normalize(hostOf(site.address))));
+  const customIds = new Set(state.customCatalogSites.map((r) => r.id));
+  const allRecords = [...state.customCatalogSites, ...PTD_SITE_RECORDS];
   const query = state.probeQuery.trim().toLowerCase();
-  const records = PTD_SITE_RECORDS
+  const records = allRecords
     .filter((record) => !record.dead)
     .filter((record) => {
       if (!query) return true;
@@ -94,16 +123,18 @@ function probeArea(state: WindowState): string {
   const selectable = records.filter((record) => !importedHosts.has(normalize(record.hosts[0] ?? record.id)));
   const pickedCount = state.probePicked.filter((id) => selectable.some((record) => record.id === id)).length;
   const list = records.length > 0
-    ? `<ul class="cand-list">${records.map((record) => probeRow(state, record, importedHosts)).join('')}</ul>`
+    ? `<ul class="cand-list">${records.map((record) => probeRow(state, record, importedHosts, customIds.has(record.id))).join('')}</ul>`
     : '<p class="empty-hint">没有匹配的站点。</p>';
   return `<div class="toolbar">
-      <label class="search-field">${icon('search')}<input type="search" data-probe-query data-focus-key="probe-query" placeholder="按名称 / 别名 / 域名过滤 ${PTD_SITE_RECORDS.filter((r) => !r.dead).length} 个站点" value="${attr(state.probeQuery)}"></label>
+      <label class="search-field">${icon('search')}<input type="search" data-probe-query data-focus-key="probe-query" placeholder="按名称 / 别名 / 域名过滤 ${allRecords.filter((r) => !r.dead).length} 个站点" value="${attr(state.probeQuery)}"></label>
       <div class="toolbar-actions">
+        <button type="button" class="ghost" data-action="toggle-custom-catalog">${icon('plus')}维护清单</button>
         <button type="button" class="ghost" data-action="probe-select-all" ${selectable.length === 0 ? 'disabled' : ''}>全选 ${selectable.length}</button>
         <button type="button" class="ghost" data-action="probe-clear" ${state.probePicked.length === 0 ? 'disabled' : ''}>清空勾选</button>
         <button type="button" class="primary" data-action="run-probe" ${pickedCount === 0 || state.probeBusy ? 'disabled' : ''}>${state.probeBusy ? '探测中…' : `探测导入 ${pickedCount} 个`}${icon('sites')}</button>
       </div>
     </div>
+    ${customCatalogForm(state)}
     ${list}`;
 }
 

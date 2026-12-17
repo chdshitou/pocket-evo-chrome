@@ -1652,6 +1652,31 @@ export function parseInfoBar(html: string): InfoBarStats {
       seedingCount: audiences.seeding != null ? Number(audiences.seeding) : undefined,
     };
   }
+  // BlueBird 等站点的右上角弹出个人资料卡 (#pr-me)
+  const prMe = doc.querySelector('#pr-me');
+  if (prMe) {
+    const normRuSize = (raw: string): string => raw
+      .replace(/\u00a0/g, ' ')
+      .replace(/(\d),(\d)/g, '$1.$2')
+      .replace(/ТБ/gi, 'TB')
+      .replace(/ГБ/gi, 'GB')
+      .replace(/МБ/gi, 'MB')
+      .replace(/КБ/gi, 'KB')
+      .replace(/\bБ\b/gi, 'B')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const barItems = Array.from(prMe.querySelectorAll('.me-bars > div'));
+    const upEl = barItems.find((el) => el.querySelector('i.up')) ?? barItems[0];
+    const dnEl = barItems.find((el) => el.querySelector('i.down')) ?? barItems[1];
+    const upRaw = (upEl?.querySelector('.bl b')?.textContent ?? '').trim();
+    const dnRaw = (dnEl?.querySelector('.bl b')?.textContent ?? '').trim();
+    const upVal = upRaw ? normRuSize(upRaw) : undefined;
+    const dnVal = dnRaw ? normRuSize(dnRaw) : undefined;
+    const level = (prMe.querySelector('.me-cls .me-pill span')?.textContent ?? '').trim() || undefined;
+    if (upVal || dnVal || level) {
+      return { uploaded: upVal, downloaded: dnVal, level };
+    }
+  }
   const scope = infoBarScopeText(doc);
   if (!scope) return {};
   return {
@@ -1695,7 +1720,7 @@ export function parseKaragargaUserInfo(html: string): UserStats | null {
   const downloaded = rowCell(/^Downloaded$/);
   if (downloaded) out.downloaded = sizeIn(downloaded) ?? downloaded;
   // 分享率：资料页没有 Share ratio 行，只在顶栏写「Ratio: Inf. (↑35.44GB w/7.57GB bonus ↓0.00B)」
-  const ratio = rowCell(/^Share ratio$/) ?? (doc.body.textContent ?? '').match(/Ratio:\s*(∞|Inf\.?\d*|[\d.]+)/i)?.[0].replace(/^Ratio:\s*/i, '');
+  const ratio = rowCell(/^Share ratio$/) ?? (doc.body?.textContent ?? '').match(/Ratio:\s*(∞|Inf\.?\d*|[\d.]+)/i)?.[0].replace(/^Ratio:\s*/i, '');
   if (ratio) out.ratio = firstRatioIn(ratio);
   const bonus = rowCell(/^Bonus$/);
   if (bonus) out.bonus = sizeIn(bonus) ?? bonus;
@@ -3329,6 +3354,7 @@ export async function fetchHomepage(site: StoredSite, http: HttpExecutor): Promi
     }
     return {
       userId: (response.text.match(/id=["']info_block["'][\s\S]*?userdetails\.php\?id=(\d+)/i)
+        ?? response.text.match(/id=["']pr-me["'][\s\S]*?userdetails\.php\?id=(\d+)/i)
         ?? response.text.match(/userdetails\.php\?id=(\d+)/i))?.[1] ?? null,
       seedingFromTopBar: parseTopBarSeeding(response.text),
       infoBar: parseInfoBar(response.text),
@@ -3450,9 +3476,25 @@ async function fetchPtdAccountStats(site: StoredSite, http: HttpExecutor): Promi
   if (!homeResp.ok) throw new Error(`首页请求失败：HTTP ${homeResp.status}`);
   const homeAccess = pageAccessError(homeResp.text);
   if (homeAccess) throw new Error(homeAccess);
-  const self = ptdAccountSelf(kind, homeResp.text);
-  if (!self) throw new Error('未能从首页发现当前登录用户，请先登录该站并更新登录凭据');
-  const bar = parsePtdAccountHome(kind, homeResp.text);
+  let homeText = homeResp.text;
+  let self = ptdAccountSelf(kind, homeText);
+  if (!self && kind === 'karagarga') {
+    const browseResp = await fetchWithCookie(site, `${siteOrigin(site)}/browse.php`, http, profile.headers).catch(() => null);
+    if (browseResp?.ok && !pageAccessError(browseResp.text)) {
+      const browseSelf = ptdAccountSelf(kind, browseResp.text);
+      if (browseSelf) {
+        self = browseSelf;
+        homeText = browseResp.text;
+      }
+    }
+  }
+  if (!self) {
+    const pageTitle = (homeText.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    const hasLogout = /logout\.php/i.test(homeText);
+    const hasCookie = Boolean(site.cookie?.trim());
+    throw new Error(`未能从首页发现当前登录用户，请先登录该站并更新登录凭据（诊断: HTTP ${homeResp.status} · title="${pageTitle}" · cookie=${hasCookie ? '有' : '无'} · logout=${hasLogout ? '有' : '无'}）`);
+  }
+  const bar = parsePtdAccountHome(kind, homeText);
   const stats: SiteStats = { updatedAt: Date.now(), userId: self.userId, username: self.username || bar.username };
   let failure = '未能解析用户信息或做种列表，需要补充该站的页面/API 适配';
   let hasUserInfo = false;

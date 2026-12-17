@@ -160,6 +160,8 @@ export function searchPerfPanel(state: WindowState): string {
 const LOG_FILTERS: Array<{ id: AppLogFilter; label: string }> = [
   { id: 'all', label: '全部' },
   { id: 'error', label: '仅异常' },
+  { id: 'info', label: 'Info' },
+  { id: 'debug', label: 'Debug' },
   { id: 'downloader', label: '下载器' },
   { id: 'search', label: '聚合搜索' },
   { id: 'site', label: '站点读取' },

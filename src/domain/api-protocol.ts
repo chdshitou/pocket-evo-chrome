@@ -8,7 +8,7 @@ export function apiProtocol(address: string): ArchitectureId | null {
       'bibliotik.me':'private', 'www.bibliotik.me':'private',
       'beyond-hd.me':'beyondhd',
       'exoticaz.to':'exoticaz','filelist.io':'filelist','cinemageddon.net':'cinemageddon',
-      'hdbits.org':'hdbits','karagarga.in':'karagarga','www.torrentleech.org':'torrentleech','star-space.net':'ying','iptorrents.com':'iptorrents','www.yzyy.org':'yzyy',
+      'hdbits.org':'hdbits','karagarga.in':'karagarga','www.karagarga.in':'karagarga','www.torrentleech.org':'torrentleech','star-space.net':'ying','iptorrents.com':'iptorrents','www.yzyy.org':'yzyy',
       'zhuque.in':'tnode', 'www.zhuque.in':'tnode',
       // M-Team 的 PC 端子域随版本增减（PTD 档案里就有 ap/h5/kp/next/ob/pt/tp/xp/zp），
       // 逐个列举必然漏：用户用的 tp.m-team.cc 就漏过，导致架构识别成 unknown、

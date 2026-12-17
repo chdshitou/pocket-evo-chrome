@@ -10,7 +10,19 @@ import {
 /** 用全局 fetch 适配成领域层的 HttpExecutor */
 export const httpExecutor: HttpExecutor = async (url, init) => {
   const response = await fetch(url, init);
-  const text = await response.text();
+  const contentType = response.headers.get('content-type') ?? '';
+  const charset = /charset=([a-zA-Z0-9._-]+)/i.exec(contentType)?.[1]?.toLowerCase();
+  let text: string;
+  if (charset && charset !== 'utf-8' && charset !== 'utf8') {
+    try {
+      const buf = await response.arrayBuffer();
+      text = new TextDecoder(charset).decode(buf);
+    } catch {
+      text = await response.text();
+    }
+  } else {
+    text = await response.text();
+  }
   const result: HttpResponse = {
     status: response.status,
     ok: response.ok,

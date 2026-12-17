@@ -3,9 +3,9 @@
  * 便于定位 HTTP 403、超时、解析异常等问题，并自动对敏感凭据脱敏。
  */
 
-export type AppLogLevel = 'info' | 'warn' | 'error';
+export type AppLogLevel = 'debug' | 'info' | 'warn' | 'error';
 export type AppLogScope = 'downloader' | 'search' | 'site' | 'system';
-export type AppLogFilter = 'all' | 'error' | AppLogScope;
+export type AppLogFilter = 'all' | 'error' | 'debug' | 'info' | AppLogScope;
 
 export interface AppLogEntry {
   id: string;
@@ -26,6 +26,7 @@ export const APP_LOG_SCOPE_LABELS: Record<AppLogScope, string> = {
 };
 
 export const APP_LOG_LEVEL_LABELS: Record<AppLogLevel, string> = {
+  debug: 'DEBUG',
   info: 'INFO',
   warn: 'WARN',
   error: 'ERR',
@@ -66,7 +67,7 @@ export function appendAppLog(
 
 export function normalizeAppLogs(raw: unknown): AppLogEntry[] {
   if (!Array.isArray(raw)) return [];
-  const validLevels = new Set<AppLogLevel>(['info', 'warn', 'error']);
+  const validLevels = new Set<AppLogLevel>(['debug', 'info', 'warn', 'error']);
   const validScopes = new Set<AppLogScope>(['downloader', 'search', 'site', 'system']);
   const out: AppLogEntry[] = [];
   for (const item of raw) {
@@ -93,6 +94,7 @@ export function normalizeAppLogs(raw: unknown): AppLogEntry[] {
 export function filterAppLogs(logs: AppLogEntry[], filter: AppLogFilter): AppLogEntry[] {
   if (filter === 'all') return logs;
   if (filter === 'error') return logs.filter((entry) => entry.level === 'error' || entry.level === 'warn');
+  if (filter === 'debug' || filter === 'info') return logs.filter((entry) => entry.level === filter);
   return logs.filter((entry) => entry.scope === filter);
 }
 

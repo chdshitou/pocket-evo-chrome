@@ -648,8 +648,8 @@ function searchPresetBar(state: WindowState): string {
   const presetPills = state.searchSitePresets.map((preset) => {
     const count = effectivePresetSiteIds(preset, enabledSet).length;
     const on = matchedPreset?.id === preset.id;
-    return `<span class="preset-pill-wrap${on ? ' on' : ''}">
-      <button type="button" class="preset-pill${on ? ' on' : ''}" data-action="apply-site-preset" data-preset-id="${attr(preset.id)}" aria-pressed="${on}" title="切换到「${attr(preset.name)}」分组（${count} 个启用站点）">${escapeHtml(preset.name)}<em>${count}</em></button>
+    return `<span class="preset-pill-wrap${on ? ' on' : ''}" draggable="true" data-preset-wrap="${attr(preset.id)}">
+      <button type="button" class="preset-pill${on ? ' on' : ''}" data-action="apply-site-preset" data-preset-id="${attr(preset.id)}" aria-pressed="${on}" title="切换到「${attr(preset.name)}」分组（${count} 个启用站点，可拖动排序）">${escapeHtml(preset.name)}<em>${count}</em></button>
       <button type="button" class="preset-pill-act" data-action="rename-site-preset" data-preset-id="${attr(preset.id)}" title="重命名分组" aria-label="重命名分组 ${attr(preset.name)}">✎</button>
       <button type="button" class="preset-pill-act danger" data-action="delete-site-preset" data-preset-id="${attr(preset.id)}" title="删除分组" aria-label="删除分组 ${attr(preset.name)}">×</button>
     </span>`;

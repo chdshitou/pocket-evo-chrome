@@ -7,6 +7,7 @@ import type { DoubanInfo } from '../domain/douban';
 import type { SiteDraft } from '../domain/adapt-site';
 import { createManualPage } from '../domain/torrent-pages';
 import type { ArchitectureId } from '../domain/types';
+import type { PtdSiteRecord } from '../domain/pt-depiler';
 import type { CandidateSite } from '../domain/site-import';
 import type { SearchHit } from '../domain/site-query';
 import { EMPTY_FILTERS, type SearchFilters } from '../domain/search-filter';
@@ -153,6 +154,9 @@ export interface WindowState {
   probePicked: string[];
   probeBusy: boolean;
   probeResults: Record<string, { ok: boolean; message: string }>;
+  /** 用户自定义维护的站点清单条目（与内置 PTD_SITE_RECORDS 合并参与探测） */
+  customCatalogSites: PtdSiteRecord[];
+  customCatalogOpen: boolean;
 
   // 一键读取
   read: ReadState;
@@ -358,6 +362,8 @@ export function createWindowState(): WindowState {
     probePicked: [],
     probeBusy: false,
     probeResults: {},
+    customCatalogSites: [],
+    customCatalogOpen: false,
     read: { busy: false, done: 0, total: 0, current: null, results: {} },
     readPicked: null,
     readQuery: '',
